@@ -23,17 +23,22 @@ cached variants, and watermark overlays).
 - **Threat:** An attacker requests arbitrary combinations of resize, blur,
   format, and crop parameters to exhaust CPU, memory, and cache disk space.
 - **Mitigations:**
-  - `Server.ServeHTTP` and the Laravel adapter verify the URL signature (`s`
-    parameter) **first**, before any path resolution, storage lookup, or image
-    decoding.
+  - `Server.ServeHTTP`, `laravelglide.Serve`, and `laravelglide.ResponseForRequest`
+    parse raw queries strictly with `url.ParseQuery`, reject malformed queries
+    and duplicate keys, and verify the URL signature (`s` parameter) **first**,
+    before any path resolution, storage lookup, or image decoding.
   - Verification uses `crypto/subtle.ConstantTimeCompare` and rejects missing
     signatures (`ErrSignatureMissing`), empty keys (`ErrInvalidConfig`), control
     characters, and duplicate query parameter keys (preventing HTTP Parameter
     Pollution between proxy caches and the origin).
-  - `NewHMACSignature` provides HMAC-SHA256 signing; `NewSignature` provides
-    wire compatibility with `league/glide` 4.2.1 signed URLs.
+  - `NewSignature` / `SignatureFactoryCreate` / `NewHMACSignature` sign URLs
+    with HMAC-SHA256 by default; `NewLegacyMD5Signature` provides opt-in wire
+    compatibility with `league/glide` 4.x signed URLs (also verified in constant
+    time).
   - `RequireSignature: true` fails closed (`403 Forbidden` / config error) if
     no signer is configured.
+  - `laravelglide.DirectResponse` is explicitly documented as trusted-input-only;
+    untrusted HTTP requests must use `Serve` or `ResponseForRequest`.
 
 ### 2. Path traversal, absolute paths, and symlink escapes
 
@@ -48,12 +53,20 @@ cached variants, and watermark overlays).
     percent-decoding.
   - `ServeHTTP` rejects encoded path separators (`%2f`, `%5c`) in `RawPath`.
   - `LocalFilesystem` uses Go's `os.OpenRoot` (`os.Root`), enforcing directory
-    confinement and blocking symlink escapes at the OS handle level.
+    confinement and blocking symlink escapes at the OS handle level. Prefixes
+    within a shared disk are weaker boundaries than dedicated roots; use a
+    dedicated disk/root where strict isolation is required.
   - `WatermarkManipulator` requires a dedicated `Watermarks` filesystem and
     validates `mark` with `CleanRelativePath` inside `WatermarksPathPrefix`.
-  - Cache paths (including outputs from custom `CachePathFunc` callbacks and
-    `cache_with_file_extensions` suffixes) are validated through
-    `CleanRelativePath`.
+  - Cache paths (including outputs from custom `CachePathFunc` callbacks) are
+    scoped to the source/watermark security domain by default (`CacheNamespace`
+    required for opaque filesystems unless `UnscopedCachePath` is opted in),
+    validated through `CleanRelativePath`, and `CacheWithFileExtensions` emits
+    only safe raster extensions (`jpg`, `png`, `gif`, `webp`, `tiff`).
+  - `URLBuilder.GetURL` signs the canonical decoded URL path and escapes every
+    segment via `url.PathEscape`; HTTP handlers decode once (`r.URL.Path`) and
+    pass decoded paths to `ImageResponseDecoded` so literal `%` and `#`
+    filenames round-trip without fragment or origin smuggling.
 
 ### 3. Pixel bombs, decompression bombs, and CPU exhaustion
 
@@ -67,16 +80,21 @@ cached variants, and watermark overlays).
     `markw`/`markh`, and `border` widths **before reading or decoding** any
     image bytes.
   - `Filesystem.Read` enforces `MaxInputBytes` (default 32 MiB) for source files
-    and `MaxWatermarkInputBytes` (default 8 MiB) for watermarks.
-  - `laravel-go-image`'s header preflight enforces `MaxDimension` (default
-    8192), `MaxPixels` (default 24M), and `MaxFrames` (default 512) before
-    allocating pixel buffers; watermarks use separate stricter caps
-    (`MaxWatermarkDimension` 4096, `MaxWatermarkPixels` 16M, single frame).
-  - `BlurManipulator` caps Gaussian blur passes at `Limits.MaxBlur` (default 32).
-  - `SizeManipulator` and `BorderManipulator` re-check every intermediate and
-    expanded canvas dimension against `MaxDimension` and `MaxPixels` before
-    allocating.
-  - SVG uploads are rejected by `laravel-go-image` (`image.ErrSVG`).
+    and `MaxWatermarkInputBytes` (default 8 MiB) for watermarks; `MaxOutputBytes`
+    (default 64 MiB) bounds encoded outputs before caching and when reading
+    cached responses.
+  - `laravelglide.Package.Register` validates configured disk names exist and
+    rejects `config.ReadThroughDisk` configurations with promotion enabled
+    (`Promotion != config.PromoteNever`), avoiding unbounded fallback spooling
+    before `GetWithLimit` runs.
+  - `RenderCoordinator` coalesces concurrent cold renders for the same cache key
+    and bounds simultaneous transforms to `MaxConcurrentRenders`.
+  - `SizeManipulator` and `BorderManipulator` enforce `MaxImageSize` (using
+    overflow-safe arithmetic even when one axis clamps to 1) as well as
+    `MaxDimension` and `MaxPixels` before allocating resized or expanded canvases.
+  - `ServeHTTP` and `laravelglide.ResponseForRequest` derive `Content-Type` from
+    actual raster magic bytes (`DetectSafeRasterMIME`), never trusting storage
+    extension metadata, and fail closed on non-raster cached payloads.
 
 ### 4. Content-type sniffing and error information leakage
 

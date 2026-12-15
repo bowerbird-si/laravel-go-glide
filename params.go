@@ -85,8 +85,8 @@ func phpQueryEscape(s string) string {
 	return b.String()
 }
 
-// parsePHPNumeric parses a PHP is_numeric string (trimmed decimal/float) to float64.
-// It rejects NaN, Inf, hex prefixes, underscores, and non-numeric suffixes.
+// parsePHPNumeric parses a PHP is_numeric string (trimmed decimal/float/scientific)
+// to float64. It rejects NaN, Inf, hex prefixes, underscores, and non-numeric suffixes.
 func parsePHPNumeric(s string) (float64, bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
@@ -95,7 +95,6 @@ func parsePHPNumeric(s string) (float64, bool) {
 	if strings.ContainsAny(trimmed, "_xXpP") {
 		return 0, false
 	}
-	// Reject Go's Inf / NaN strings.
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "inf") || strings.Contains(lower, "nan") {
 		return 0, false
@@ -107,15 +106,41 @@ func parsePHPNumeric(s string) (float64, bool) {
 	return v, true
 }
 
-// parsePHPInt parses a string the way PHP's (int) cast handles numeric prefixes
-// for width/height parameters (e.g. "100" -> 100, "100.1" -> 100, "-5" -> -5, "abc" -> 0).
-func parsePHPInt(s string) (int, bool) {
+// parsePHPInt parses a string the way PHP's (int) cast handles numeric inputs
+// for width/height parameters (e.g. "100" -> 100, "100.1" -> 100, "2e1" -> 20,
+// "-5" -> -5, "abc" -> 0). Returns overflow=true if a positive numeric value
+// exceeds safe integer bounds.
+func parsePHPInt(s string) (val int, ok bool, overflow bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
-		return 0, false
+		return 0, false, false
 	}
+
+	// Handle full numeric strings including scientific notation ("2e1" -> 20).
+	if v, numOK := parsePHPNumeric(trimmed); numOK {
+		trunc := math.Trunc(v)
+		if trunc > 1e9 {
+			return 0, false, true
+		}
+		if trunc < -1e9 {
+			return -1, true, false
+		}
+		return int(trunc), true, false
+	}
+	// Detect float overflow (e.g. "1e400") for positive numeric prefixes.
+	if trimmed[0] != '-' && strings.ContainsAny(trimmed, "eE") {
+		if _, err := strconv.ParseFloat(trimmed, 64); err != nil && strings.Contains(err.Error(), "value out of range") {
+			return 0, false, true
+		}
+	}
+
+	// Fallback: leading integer prefix (PHP (int)"100px" -> 100).
 	i := 0
-	if trimmed[i] == '+' || trimmed[i] == '-' {
+	neg := false
+	if trimmed[i] == '+' {
+		i++
+	} else if trimmed[i] == '-' {
+		neg = true
 		i++
 	}
 	startDigits := i
@@ -123,16 +148,19 @@ func parsePHPInt(s string) (int, bool) {
 		i++
 	}
 	if i == startDigits {
-		return 0, false
+		return 0, false, false
 	}
 	n, err := strconv.ParseInt(trimmed[:i], 10, 64)
 	if err != nil {
-		return 0, false
+		if !neg {
+			return 0, false, true
+		}
+		return -1, true, false
 	}
-	if n > math.MaxInt || n < math.MinInt {
-		return 0, false
+	if n > 1_000_000_000 {
+		return 0, false, true
 	}
-	return int(n), true
+	return int(n), true, false
 }
 
 // parsePHPBool mirrors PHP's filter_var($v, FILTER_VALIDATE_BOOLEAN).

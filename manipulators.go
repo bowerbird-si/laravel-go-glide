@@ -329,12 +329,20 @@ func limitDimensions(w, h, maxImageSize int) (int, int) {
 	if maxImageSize <= 0 || w <= 0 || h <= 0 {
 		return w, h
 	}
-	area := float64(w) * float64(h)
-	limit := float64(maxImageSize)
+	limit := int64(maxImageSize)
+	area := int64(w) * int64(h)
 	if area > limit {
-		factor := math.Sqrt(area / limit)
+		factor := math.Sqrt(float64(area) / float64(limit))
 		w = max(1, int(float64(w)/factor))
 		h = max(1, int(float64(h)/factor))
+		// Guard against rounding or clamping one axis to 1 leaving w*h > maxImageSize.
+		if int64(w)*int64(h) > limit {
+			if w >= h {
+				w = max(1, int(limit/int64(h)))
+			} else {
+				h = max(1, int(limit/int64(w)))
+			}
+		}
 	}
 	return w, h
 }
@@ -637,7 +645,8 @@ func (m BackgroundManipulator) Run(_ context.Context, img *image.Image, params P
 
 // BorderManipulator implements PHP League\Glide\Manipulators\Border (params: border, dpr).
 type BorderManipulator struct {
-	Limits Limits
+	Limits       Limits
+	MaxImageSize int
 }
 
 // APIParams returns ["border", "dpr"].
@@ -675,8 +684,16 @@ func (m BorderManipulator) Run(_ context.Context, img *image.Image, params Param
 	switch method {
 	case "expand":
 		delta := phpRound(width * 2)
-		if err := limits.CheckDimensions(img.Width()+delta, img.Height()+delta); err != nil {
+		newW := int64(img.Width()) + int64(delta)
+		newH := int64(img.Height()) + int64(delta)
+		if newW > int64(limits.MaxDimension) || newH > int64(limits.MaxDimension) {
+			return nil, fmt.Errorf("%w: expanded border dimensions %dx%d exceed max dimension %d", ErrLimitExceeded, newW, newH, limits.MaxDimension)
+		}
+		if err := limits.CheckDimensions(int(newW), int(newH)); err != nil {
 			return nil, err
+		}
+		if m.MaxImageSize > 0 && newW*newH > int64(m.MaxImageSize) {
+			return nil, fmt.Errorf("%w: expanded border area %d exceeds max_image_size %d", ErrLimitExceeded, newW*newH, m.MaxImageSize)
 		}
 		if err := img.ResizeCanvasRelative(delta, delta, color, image.AlignCenter); err != nil {
 			return nil, err

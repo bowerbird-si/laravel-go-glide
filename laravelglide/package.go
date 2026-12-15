@@ -32,8 +32,9 @@ func New(configure ...func(cfg *Config)) *Package {
 	return &Package{configure: slices.Clone(configure)}
 }
 
-// Register installs the Glide service and, when Config.RegisterRoute is true,
-// mounts the image route on the bare router.
+// Register validates storage disks (rejecting unknown disks and promoting
+// ReadThroughDisk configurations), installs the Glide service with a shared
+// render coordinator, and mounts the bare GET image route when RegisterRoute is true.
 func (p *Package) Register(app *laravel.Registrar) error {
 	if p == nil {
 		return errors.New("laravelglide: package is nil")
@@ -52,15 +53,39 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return fmt.Errorf("laravelglide: %w", err)
 	}
 
+	fsCfg := app.Config().Filesystems
+	srcDiskName, srcScope, err := validateDiskConfig("source", cfg.SourceDisk, fsCfg)
+	if err != nil {
+		return fmt.Errorf("laravelglide: %w", err)
+	}
+	cacheDiskName, cacheScope, err := validateDiskConfig("cache", cfg.CacheDisk, fsCfg)
+	if err != nil {
+		return fmt.Errorf("laravelglide: %w", err)
+	}
+	var wmDiskName, wmScope string
+	if cfg.WatermarksDisk != "" {
+		wmDiskName, wmScope, err = validateDiskConfig("watermarks", cfg.WatermarksDisk, fsCfg)
+		if err != nil {
+			return fmt.Errorf("laravelglide: %w", err)
+		}
+	}
+
 	signer, err := cfg.Signer()
 	if err != nil {
 		return fmt.Errorf("laravelglide: %w", err)
 	}
 
 	svc := &service{
-		config: cfg.Clone(),
-		signer: signer,
-		urls:   glide.NewURLBuilder(cfg.BaseURL, signer),
+		config:        cfg.Clone(),
+		signer:        signer,
+		urls:          glide.NewURLBuilder(cfg.BaseURL, signer),
+		coordinator:   glide.NewRenderCoordinator(cfg.Limits.MaxConcurrentRenders),
+		srcDiskName:   srcDiskName,
+		srcScopeID:    srcScope,
+		cacheDiskName: cacheDiskName,
+		cacheScopeID:  cacheScope,
+		wmDiskName:    wmDiskName,
+		wmScopeID:     wmScope,
 	}
 	app.Services(svc)
 
@@ -82,10 +107,74 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	return nil
 }
 
+// validateDiskConfig checks that diskName (or fsCfg.Default when empty) exists
+// in fsCfg.Disks, rejects promoting ReadThroughDisk chains (which can spool
+// unbounded fallback objects before GetWithLimit enforces byte caps), and
+// returns a canonical scope ID for cache isolation.
+func validateDiskConfig(role, diskName string, fsCfg config.Filesystems) (string, string, error) {
+	resolved := diskName
+	if resolved == "" {
+		resolved = fsCfg.Default
+	}
+	if resolved == "" {
+		return "", "", fmt.Errorf("%w: %s storage disk is not configured", glide.ErrInvalidConfig, role)
+	}
+	if _, ok := fsCfg.Disks[resolved]; !ok {
+		return "", "", fmt.Errorf("%w: %s storage disk %q is not defined in config.Filesystems.Disks", glide.ErrInvalidConfig, role, resolved)
+	}
+	scope, err := inspectDiskChain(role, resolved, fsCfg.Disks, map[string]bool{})
+	if err != nil {
+		return "", "", err
+	}
+	return resolved, scope, nil
+}
+
+func inspectDiskChain(role, name string, disks map[string]config.Disk, seen map[string]bool) (string, error) {
+	if seen[name] {
+		return "", fmt.Errorf("%w: cyclic storage disk reference %q", glide.ErrInvalidConfig, name)
+	}
+	seen[name] = true
+	defer delete(seen, name)
+	disk, ok := disks[name]
+	if !ok {
+		return "", fmt.Errorf("%w: %s storage disk %q is not defined", glide.ErrInvalidConfig, role, name)
+	}
+	switch d := disk.(type) {
+	case config.LocalDisk:
+		return fmt.Sprintf("laravel-local:%s:%s", name, d.Root), nil
+	case config.S3Disk:
+		return fmt.Sprintf("laravel-s3:%s:%s:%s:%s", name, d.Region, d.Endpoint, d.Bucket), nil
+	case config.CloudDisk:
+		return fmt.Sprintf("laravel-cloud:%s:%s:%s:%s", name, d.Region, d.Endpoint, d.Bucket), nil
+	case config.ReadThroughDisk:
+		if d.Promotion != config.PromoteNever {
+			return "", fmt.Errorf("%w: %s disk %q uses ReadThroughDisk with promotion enabled; set Promotion: config.PromoteNever so byte limits are enforced before reading fallback objects", glide.ErrInvalidConfig, role, name)
+		}
+		pScope, err := inspectDiskChain(role, d.Primary, disks, seen)
+		if err != nil {
+			return "", err
+		}
+		fScope, err := inspectDiskChain(role, d.Fallback, disks, seen)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("laravel-rt:%s(%s|%s)", name, pScope, fScope), nil
+	default:
+		return fmt.Sprintf("laravel-disk:%s:%T", name, disk), nil
+	}
+}
+
 type service struct {
-	config Config
-	signer glide.Signer
-	urls   *glide.URLBuilder
+	config        Config
+	signer        glide.Signer
+	urls          *glide.URLBuilder
+	coordinator   *glide.RenderCoordinator
+	srcDiskName   string
+	srcScopeID    string
+	cacheDiskName string
+	cacheScopeID  string
+	wmDiskName    string
+	wmScopeID     string
 }
 
 // ConfigFrom returns a copy of the registered Glide configuration for ctx.
@@ -100,11 +189,26 @@ func URL(ctx context.Context, imagePath string, params glide.Params) (string, er
 	return svc.urls.GetURL(imagePath, params)
 }
 
-// ServerFrom constructs a *glide.Server wired to the application's configured
-// Laravel storage disks from ctx.
+// ServerFrom constructs a *glide.Server wired to the application's validated
+// Laravel storage disks and shared RenderCoordinator from ctx.
 func ServerFrom(ctx context.Context) (*glide.Server, error) {
 	svc := laravel.ServicesOf[*service](ctx)
 	cfg := svc.config
+
+	// Re-verify disk existence in the active config in case it changed dynamically.
+	if appCfg := config.From(ctx); appCfg != nil {
+		if _, _, err := validateDiskConfig("source", cfg.SourceDisk, appCfg.Filesystems); err != nil {
+			return nil, err
+		}
+		if _, _, err := validateDiskConfig("cache", cfg.CacheDisk, appCfg.Filesystems); err != nil {
+			return nil, err
+		}
+		if cfg.WatermarksDisk != "" {
+			if _, _, err := validateDiskConfig("watermarks", cfg.WatermarksDisk, appCfg.Filesystems); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	srcDisk := resolveDisk(ctx, cfg.SourceDisk)
 	if srcDisk == nil {
@@ -115,11 +219,11 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		return nil, fmt.Errorf("%w: cache storage disk %q is unavailable", glide.ErrInvalidConfig, cfg.CacheDisk)
 	}
 
-	srcFS, err := NewStorageFilesystem(srcDisk)
+	srcFS, err := NewStorageFilesystem(srcDisk, svc.srcScopeID)
 	if err != nil {
 		return nil, err
 	}
-	cacheFS, err := NewStorageFilesystem(cacheDisk)
+	cacheFS, err := NewStorageFilesystem(cacheDisk, svc.cacheScopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +234,7 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		if wmDisk == nil {
 			return nil, fmt.Errorf("%w: watermarks storage disk %q is unavailable", glide.ErrInvalidConfig, cfg.WatermarksDisk)
 		}
-		wmFS, err = NewStorageFilesystem(wmDisk)
+		wmFS, err = NewStorageFilesystem(wmDisk, svc.wmScopeID)
 		if err != nil {
 			return nil, err
 		}
@@ -142,6 +246,7 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		SourcePathPrefix:        cfg.SourcePathPrefix,
 		Cache:                   cacheFS,
 		CachePathPrefix:         cfg.CachePathPrefix,
+		CacheNamespace:          cfg.CacheNamespace,
 		Watermarks:              wmFS,
 		WatermarksPathPrefix:    cfg.WatermarksPathPrefix,
 		BaseURL:                 baseURLPath,
@@ -151,14 +256,17 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		CacheWithFileExtensions: cfg.CacheWithFileExtensions,
 		MaxImageSize:            cfg.MaxImageSize,
 		Limits:                  cfg.Limits,
+		Coordinator:             svc.coordinator,
 		Signer:                  svc.signer,
 		RequireSignature:        cfg.RequireSignature,
 	})
 }
 
-// Response generates (or loads from cache) the image for imagePath and params
-// and wraps it in a *web.Response with caching and security headers.
-func Response(ctx context.Context, imagePath string, params glide.Params) (*web.Response, error) {
+// DirectResponse generates (or loads from cache) an image for TRUSTED,
+// server-generated imagePath and params without verifying an HTTP signature.
+// Never pass untrusted request paths or query parameters to DirectResponse;
+// use Serve or ResponseForRequest for HTTP requests.
+func DirectResponse(ctx context.Context, imagePath string, params glide.Params) (*web.Response, error) {
 	srv, err := ServerFrom(ctx)
 	if err != nil {
 		return nil, err
@@ -170,24 +278,21 @@ func Response(ctx context.Context, imagePath string, params glide.Params) (*web.
 	return intoWebResponse(resp, true), nil
 }
 
-// Serve is the Laravel for Go web.Handler serving Glide image URLs.
-// It rejects duplicate query keys and verifies signatures in constant time
-// BEFORE resolving paths, touching storage disks, or decoding image bytes.
-func Serve(r *web.Request) *web.Response {
+// ResponseForRequest is the request-aware controller helper for custom Laravel
+// routes. It strictly parses the query string, rejects duplicate keys, verifies
+// the URL signature in constant time BEFORE resolving storage disks or decoding,
+// handles conditional GET (304 Not Modified), and returns a hardened image response.
+func ResponseForRequest(r *web.Request) *web.Response {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return web.Abort(http.StatusMethodNotAllowed)
 	}
 
 	svc := laravel.ServicesOf[*service](r)
 
-	// Reject duplicate query parameter keys (HTTP parameter pollution).
-	query := r.URL.Query()
-	for _, vals := range query {
-		if len(vals) > 1 {
-			return web.Abort(http.StatusBadRequest)
-		}
+	params, err := glide.ParseStrictQuery(r.URL.RawQuery)
+	if err != nil {
+		return web.Abort(http.StatusBadRequest)
 	}
-	params := glide.ParamsFromQuery(query)
 
 	// Verify signature FIRST in constant time before any disk or decode work.
 	if svc.signer != nil {
@@ -211,7 +316,7 @@ func Serve(r *web.Request) *web.Response {
 		return web.Abort(glide.HTTPStatusForError(err))
 	}
 
-	resp, err := srv.ImageResponse(r, r.URL.Path, params)
+	resp, err := srv.ImageResponseDecoded(r, r.URL.Path, params)
 	if err != nil {
 		return web.Abort(glide.HTTPStatusForError(err))
 	}
@@ -225,6 +330,12 @@ func Serve(r *web.Request) *web.Response {
 	}
 
 	return intoWebResponse(resp, r.Method == http.MethodGet)
+}
+
+// Serve is the Laravel for Go web.Handler mounted on the configured Glide route.
+// It delegates to ResponseForRequest so signatures are verified before any work.
+func Serve(r *web.Request) *web.Response {
+	return ResponseForRequest(r)
 }
 
 func resolveDisk(ctx context.Context, name string) *storage.Disk {

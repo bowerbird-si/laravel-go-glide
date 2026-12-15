@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -18,7 +19,8 @@ import (
 )
 
 // CachePathFunc customizes cache path generation, corresponding to PHP
-// Server::setCachePathCallable.
+// Server::setCachePathCallable. Returned paths are validated and confined
+// within the server's cache namespace.
 type CachePathFunc func(server *Server, imagePath string, params Params) (string, error)
 
 // ServerConfig configures a Glide Server, corresponding to PHP ServerFactory::create.
@@ -31,6 +33,15 @@ type ServerConfig struct {
 	Cache Filesystem
 	// CachePathPrefix prepends a subdirectory to generated cache paths.
 	CachePathPrefix string
+	// CacheNamespace sets an explicit isolation namespace under CachePathPrefix.
+	// Required when Source or Watermarks does not implement ScopedFilesystem
+	// unless UnscopedCachePath is explicitly enabled.
+	CacheNamespace string
+	// UnscopedCachePath disables automatic source/watermark cache namespacing so
+	// cache paths match PHP league/glide 4.x's raw "<sourcePath>/<xxh3>" layout.
+	// Only enable when the cache filesystem is dedicated to a single source and
+	// watermark security domain.
+	UnscopedCachePath bool
 	// Watermarks is an optional filesystem dedicated to watermark overlays.
 	Watermarks Filesystem
 	// WatermarksPathPrefix prepends a subdirectory inside the Watermarks filesystem.
@@ -44,14 +55,16 @@ type ServerConfig struct {
 	// GroupCacheInFolders groups cached variants under "<sourcePath>/<hash>".
 	// Pointer distinguishes omitted (defaults to true, matching PHP) from explicit false.
 	GroupCacheInFolders *bool
-	// CacheWithFileExtensions appends ".<ext>" to cache filenames (defaults to false).
+	// CacheWithFileExtensions appends a safe raster ".<ext>" suffix to cache filenames (defaults to false).
 	CacheWithFileExtensions bool
-	// CachePathFunc overrides default xxh3 cache path generation.
+	// CachePathFunc overrides default xxh3 cache path generation (confined to the server's cache namespace).
 	CachePathFunc CachePathFunc
-	// MaxImageSize caps output width*height by scaling proportionally (0 disables).
+	// MaxImageSize caps output width*height (including expanded borders) when positive (0 disables).
 	MaxImageSize int
-	// Limits caps input sizes, output dimensions, pixels, DPR, blur, crop zoom, and watermarks.
+	// Limits caps input/output bytes, dimensions, pixels, DPR, blur, crop zoom, watermarks, and concurrency.
 	Limits Limits
+	// Coordinator optionally shares singleflight coalescing and concurrency caps across Server instances.
+	Coordinator *RenderCoordinator
 	// Signer, when set, is enforced by ServeHTTP before any storage or image work.
 	Signer Signer
 	// RequireSignature causes ServeHTTP to fail closed when Signer is nil.
@@ -82,6 +95,7 @@ type Server struct {
 	sourcePathPrefix        string
 	cache                   Filesystem
 	cachePathPrefix         string
+	cacheScope              string
 	baseURL                 string
 	defaults                Params
 	presets                 map[string]Params
@@ -90,6 +104,7 @@ type Server struct {
 	cachePathFunc           CachePathFunc
 	api                     *API
 	limits                  Limits
+	coordinator             *RenderCoordinator
 	signer                  Signer
 	requireSignature        bool
 	now                     func() time.Time
@@ -124,9 +139,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid cache_path_prefix: %v", ErrInvalidConfig, err)
 	}
+	cacheNS, err := CleanPrefix(cfg.CacheNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid cache_namespace: %v", ErrInvalidConfig, err)
+	}
 	wmPrefix, err := CleanPrefix(cfg.WatermarksPathPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid watermarks_path_prefix: %v", ErrInvalidConfig, err)
+	}
+
+	cacheScope, err := deriveCacheScope(cfg.Source, srcPrefix, cfg.Watermarks, wmPrefix, cacheNS, cfg.UnscopedCachePath)
+	if err != nil {
+		return nil, err
 	}
 
 	groupFolders := true
@@ -143,6 +167,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	manipulators := DefaultManipulators(cfg.MaxImageSize, cfg.Watermarks, wmPrefix, limits)
 	api := NewAPI(manager, manipulators, limits, cfg.MaxImageSize)
 
+	coord := cfg.Coordinator
+	if coord == nil {
+		coord = NewRenderCoordinator(limits.MaxConcurrentRenders)
+	}
+
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -153,6 +182,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		sourcePathPrefix:        srcPrefix,
 		cache:                   cfg.Cache,
 		cachePathPrefix:         cachePrefix,
+		cacheScope:              cacheScope,
 		baseURL:                 strings.Trim(cfg.BaseURL, "/"),
 		defaults:                cfg.Defaults.Clone(),
 		presets:                 presets,
@@ -161,10 +191,40 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cachePathFunc:           cfg.CachePathFunc,
 		api:                     api,
 		limits:                  limits,
+		coordinator:             coord,
 		signer:                  cfg.Signer,
 		requireSignature:        cfg.RequireSignature,
 		now:                     nowFn,
 	}, nil
+}
+
+func deriveCacheScope(src Filesystem, srcPrefix string, wm Filesystem, wmPrefix, explicitNS string, unscoped bool) (string, error) {
+	if unscoped {
+		return "", nil
+	}
+	var srcID string
+	if scoped, ok := src.(ScopedFilesystem); ok && scoped.ScopeID() != "" {
+		srcID = scoped.ScopeID()
+	} else if explicitNS == "" {
+		return "", fmt.Errorf("%w: opaque source filesystem requires CacheNamespace (or opt-in UnscopedCachePath)", ErrInvalidConfig)
+	}
+
+	var wmID string
+	if wm != nil {
+		if scoped, ok := wm.(ScopedFilesystem); ok && scoped.ScopeID() != "" {
+			wmID = scoped.ScopeID()
+		} else if explicitNS == "" {
+			return "", fmt.Errorf("%w: opaque watermarks filesystem requires CacheNamespace (or opt-in UnscopedCachePath)", ErrInvalidConfig)
+		}
+	}
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "ns=%s\x00src=%s\x00sp=%s\x00wm=%s\x00wp=%s", explicitNS, srcID, srcPrefix, wmID, wmPrefix)
+	digest := hex.EncodeToString(h.Sum(nil))[:16]
+	if explicitNS != "" {
+		return explicitNS + "/" + digest, nil
+	}
+	return digest, nil
 }
 
 // Source returns the source filesystem (PHP Server::getSource).
@@ -203,17 +263,34 @@ func (s *Server) Presets() map[string]Params {
 	return out
 }
 
-// SourcePath resolves and validates an untrusted image path against BaseURL
-// and SourcePathPrefix, corresponding to PHP Server::getSourcePath.
+func (s *Server) cacheNamespaceRoot() string {
+	switch {
+	case s.cachePathPrefix != "" && s.cacheScope != "":
+		return s.cachePathPrefix + "/" + s.cacheScope
+	case s.cachePathPrefix != "":
+		return s.cachePathPrefix
+	case s.cacheScope != "":
+		return s.cacheScope
+	default:
+		return ""
+	}
+}
+
+func (s *Server) applySourcePrefix(unprefixed string) string {
+	if s.sourcePathPrefix != "" {
+		return s.sourcePathPrefix + "/" + unprefixed
+	}
+	return unprefixed
+}
+
+// SourcePath resolves and validates a raw (possibly percent-encoded) image path
+// against BaseURL and SourcePathPrefix, corresponding to PHP Server::getSourcePath.
 func (s *Server) SourcePath(imagePath string) (string, error) {
 	cleaned, err := CleanRequestPath(imagePath, s.baseURL)
 	if err != nil {
 		return "", err
 	}
-	if s.sourcePathPrefix != "" {
-		return s.sourcePathPrefix + "/" + cleaned, nil
-	}
-	return cleaned, nil
+	return s.applySourcePrefix(cleaned), nil
 }
 
 // SourceFileExists reports whether the resolved source file exists,
@@ -259,25 +336,25 @@ func (s *Server) AllParams(params Params) Params {
 	return filtered
 }
 
-// CachePath computes the deterministic xxh3 cache path for imagePath and params,
-// corresponding to PHP Server::getCachePath.
-func (s *Server) CachePath(imagePath string, params Params) (string, error) {
+func (s *Server) cachePathForClean(unprefixed string, rawPath string, params Params) (string, error) {
+	nsRoot := s.cacheNamespaceRoot()
+
 	if s.cachePathFunc != nil {
-		custom, err := s.cachePathFunc(s, imagePath, params)
+		custom, err := s.cachePathFunc(s, rawPath, params)
 		if err != nil {
 			return "", err
 		}
-		return CleanRelativePath(custom)
-	}
-
-	srcPath, err := s.SourcePath(imagePath)
-	if err != nil {
-		return "", err
-	}
-
-	unprefixed := srcPath
-	if s.sourcePathPrefix != "" {
-		unprefixed = strings.TrimPrefix(srcPath, s.sourcePathPrefix+"/")
+		cleanCustom, err := CleanRelativePath(custom)
+		if err != nil {
+			return "", err
+		}
+		if nsRoot != "" {
+			// Confine custom cache paths inside the server's assigned namespace.
+			if cleanCustom != nsRoot && !strings.HasPrefix(cleanCustom, nsRoot+"/") {
+				cleanCustom = nsRoot + "/" + cleanCustom
+			}
+		}
+		return CleanRelativePath(cleanCustom)
 	}
 
 	all := s.AllParams(params)
@@ -291,28 +368,52 @@ func (s *Server) CachePath(imagePath string, params Params) (string, error) {
 		cachedPath = unprefixed + "/" + cachedPath
 	}
 
-	if s.cachePathPrefix != "" {
-		cachedPath = s.cachePathPrefix + "/" + cachedPath
+	if nsRoot != "" {
+		cachedPath = nsRoot + "/" + cachedPath
 	}
 
 	if s.cacheWithFileExtensions {
-		ext := all["fm"]
-		if ext == "" {
-			ext = strings.TrimPrefix(path.Ext(unprefixed), ".")
-		}
-		if strings.EqualFold(ext, "pjpg") {
-			ext = "jpg"
-		}
-		if ext != "" {
-			// Ensure extension cannot inject path separators or traversal.
-			if strings.ContainsAny(ext, "/\\.") || hasForbiddenPathChars(ext) {
-				return "", fmt.Errorf("%w: invalid cache extension %q", ErrInvalidPath, ext)
-			}
-			cachedPath += "." + strings.ToLower(ext)
-		}
+		ext := safeCacheExtension(all["fm"], unprefixed)
+		cachedPath += "." + ext
 	}
 
 	return CleanRelativePath(cachedPath)
+}
+
+// safeCacheExtension restricts cache filename suffixes strictly to known raster
+// image extensions (matching Glide's Encoder fallback to "jpg").
+func safeCacheExtension(fm string, sourcePath string) string {
+	candidate := strings.ToLower(strings.TrimSpace(fm))
+	if candidate == "" {
+		candidate = strings.ToLower(strings.TrimPrefix(path.Ext(sourcePath), "."))
+	}
+	switch candidate {
+	case "jpg", "jpeg", "pjpg":
+		return "jpg"
+	case "png":
+		return "png"
+	case "gif":
+		return "gif"
+	case "webp":
+		return "webp"
+	case "tiff", "tif":
+		return "tiff"
+	default:
+		return "jpg"
+	}
+}
+
+// CachePath computes the deterministic xxh3 cache path for imagePath and params,
+// corresponding to PHP Server::getCachePath.
+func (s *Server) CachePath(imagePath string, params Params) (string, error) {
+	if s.cachePathFunc != nil {
+		return s.cachePathForClean("", imagePath, params)
+	}
+	unprefixed, err := CleanRequestPath(imagePath, s.baseURL)
+	if err != nil {
+		return "", err
+	}
+	return s.cachePathForClean(unprefixed, imagePath, params)
 }
 
 // CacheFileExists reports whether the manipulated variant is already cached,
@@ -326,7 +427,8 @@ func (s *Server) CacheFileExists(ctx context.Context, imagePath string, params P
 }
 
 // DeleteCache removes all cached variants for imagePath when GroupCacheInFolders
-// is enabled, corresponding to PHP Server::deleteCache.
+// is enabled, corresponding to PHP Server::deleteCache. Deletion is strictly
+// confined beneath the server's cache namespace.
 func (s *Server) DeleteCache(ctx context.Context, imagePath string) error {
 	if !s.groupCacheInFolders {
 		return fmt.Errorf("%w: deleting cached image manipulations requires GroupCacheInFolders", ErrInvalidConfig)
@@ -336,87 +438,86 @@ func (s *Server) DeleteCache(ctx context.Context, imagePath string) error {
 		return err
 	}
 	dir := path.Dir(cachePath)
-	if dir == "." || dir == "" {
-		return fmt.Errorf("%w: cannot determine cache folder", ErrInvalidPath)
+	nsRoot := s.cacheNamespaceRoot()
+	if dir == "." || dir == "" || dir == nsRoot {
+		return fmt.Errorf("%w: refusing to delete cache namespace root", ErrInvalidPath)
+	}
+	if nsRoot != "" && !strings.HasPrefix(dir, nsRoot+"/") {
+		return fmt.Errorf("%w: cache folder %q outside server namespace", ErrInvalidPath, dir)
 	}
 	return s.cache.DeleteDirectory(ctx, dir)
+}
+
+func (s *Server) makeImageResolved(ctx context.Context, unprefixed string, rawPath string, params Params) (string, error) {
+	srcPath := s.applySourcePrefix(unprefixed)
+	allParams := s.AllParams(params)
+	if err := s.api.ValidateParams(allParams); err != nil {
+		return "", err
+	}
+	cachePath, err := s.cachePathForClean(unprefixed, rawPath, params)
+	if err != nil {
+		return "", err
+	}
+
+	if exists, err := s.cache.FileExists(ctx, cachePath); err == nil && exists {
+		return cachePath, nil
+	}
+
+	return s.coordinator.Do(ctx, cachePath, func() (string, error) {
+		// Re-check cache after waiting on singleflight/semaphore.
+		if exists, err := s.cache.FileExists(ctx, cachePath); err == nil && exists {
+			return cachePath, nil
+		}
+
+		srcExists, err := s.source.FileExists(ctx, srcPath)
+		if err != nil {
+			return "", fmt.Errorf("%w: check source: %v", ErrFilesystem, err)
+		}
+		if !srcExists {
+			return "", fmt.Errorf("%w: %s", ErrFileNotFound, srcPath)
+		}
+
+		sourceBytes, err := s.source.Read(ctx, srcPath, s.limits.MaxInputBytes)
+		if err != nil {
+			return "", err
+		}
+
+		encoded, err := s.api.Run(ctx, sourceBytes, allParams)
+		if err != nil {
+			return "", err
+		}
+
+		outBytes := encoded.Bytes()
+		if int64(len(outBytes)) > s.limits.MaxOutputBytes {
+			return "", fmt.Errorf("%w: encoded output size %d exceeds max %d", ErrLimitExceeded, len(outBytes), s.limits.MaxOutputBytes)
+		}
+
+		if err := s.cache.Write(ctx, cachePath, outBytes); err != nil {
+			return "", fmt.Errorf("%w: write cache: %v", ErrFilesystem, err)
+		}
+
+		return cachePath, nil
+	})
 }
 
 // MakeImage generates the manipulated image into the cache if not already present
 // and returns the cache path, corresponding to PHP Server::makeImage.
 func (s *Server) MakeImage(ctx context.Context, imagePath string, params Params) (string, error) {
-	srcPath, err := s.SourcePath(imagePath)
+	unprefixed, err := CleanRequestPath(imagePath, s.baseURL)
 	if err != nil {
 		return "", err
 	}
-	allParams := s.AllParams(params)
-	if err := s.api.ValidateParams(allParams); err != nil {
-		return "", err
-	}
-	cachePath, err := s.CachePath(imagePath, params)
-	if err != nil {
-		return "", err
-	}
-
-	exists, err := s.cache.FileExists(ctx, cachePath)
-	if err == nil && exists {
-		return cachePath, nil
-	}
-
-	srcExists, err := s.source.FileExists(ctx, srcPath)
-	if err != nil {
-		return "", fmt.Errorf("%w: check source: %v", ErrFilesystem, err)
-	}
-	if !srcExists {
-		return "", fmt.Errorf("%w: %s", ErrFileNotFound, srcPath)
-	}
-
-	sourceBytes, err := s.source.Read(ctx, srcPath, s.limits.MaxInputBytes)
-	if err != nil {
-		return "", err
-	}
-
-	encoded, err := s.api.Run(ctx, sourceBytes, allParams)
-	if err != nil {
-		return "", err
-	}
-
-	if err := s.cache.Write(ctx, cachePath, encoded.Bytes()); err != nil {
-		return "", fmt.Errorf("%w: write cache: %v", ErrFilesystem, err)
-	}
-
-	return cachePath, nil
+	return s.makeImageResolved(ctx, unprefixed, imagePath, params)
 }
 
-// ImageAsBase64 generates (or loads from cache) the image and returns a data URI,
-// corresponding to PHP Server::getImageAsBase64.
-func (s *Server) ImageAsBase64(ctx context.Context, imagePath string, params Params) (string, error) {
-	cachePath, err := s.MakeImage(ctx, imagePath, params)
-	if err != nil {
-		return "", err
-	}
-	data, err := s.cache.Read(ctx, cachePath, s.limits.MaxInputBytes)
-	if err != nil {
-		return "", err
-	}
-	meta, err := s.cache.Stat(ctx, cachePath)
-	if err != nil {
-		return "", err
-	}
-	return "data:" + meta.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
-}
-
-// ImageResponse generates (or loads from cache) the image along with HTTP
-// response headers (Content-Type, Content-Length, Cache-Control, Expires,
-// ETag, Last-Modified), corresponding to PHP Server::getImageResponse.
-func (s *Server) ImageResponse(ctx context.Context, imagePath string, params Params) (*Response, error) {
-	cachePath, err := s.MakeImage(ctx, imagePath, params)
+func (s *Server) readCachedResponse(ctx context.Context, cachePath string) (*Response, error) {
+	data, err := s.cache.Read(ctx, cachePath, s.limits.MaxOutputBytes)
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.cache.Read(ctx, cachePath, s.limits.MaxInputBytes)
-	if err != nil {
-		return nil, err
+	mime, ok := DetectSafeRasterMIME(data)
+	if !ok {
+		return nil, fmt.Errorf("%w: cached payload is not a supported raster image", ErrUnsupportedFormat)
 	}
 	meta, err := s.cache.Stat(ctx, cachePath)
 	if err != nil {
@@ -429,7 +530,7 @@ func (s *Server) ImageResponse(ctx context.Context, imagePath string, params Par
 
 	return &Response{
 		Body:         data,
-		ContentType:  meta.MimeType,
+		ContentType:  mime,
 		ContentLen:   int64(len(data)),
 		CacheControl: "max-age=31536000, public",
 		Expires:      expires,
@@ -438,24 +539,75 @@ func (s *Server) ImageResponse(ctx context.Context, imagePath string, params Par
 	}, nil
 }
 
-// ServeHTTP serves GET/HEAD image requests. When a Signer is configured (or
-// RequireSignature is set), signature verification runs in constant time BEFORE
-// any path resolution, storage read, or image decoding.
+// ImageAsBase64 generates (or loads from cache) the image and returns a data URI,
+// corresponding to PHP Server::getImageAsBase64.
+func (s *Server) ImageAsBase64(ctx context.Context, imagePath string, params Params) (string, error) {
+	resp, err := s.ImageResponse(ctx, imagePath, params)
+	if err != nil {
+		return "", err
+	}
+	return "data:" + resp.ContentType + ";base64," + base64.StdEncoding.EncodeToString(resp.Body), nil
+}
+
+// ImageResponse generates (or loads from cache) the image along with HTTP
+// response headers (Content-Type, Content-Length, Cache-Control, Expires,
+// ETag, Last-Modified), corresponding to PHP Server::getImageResponse.
+// imagePath is percent-decoded once (matching PHP Server::getSourcePath).
+func (s *Server) ImageResponse(ctx context.Context, imagePath string, params Params) (*Response, error) {
+	cachePath, err := s.MakeImage(ctx, imagePath, params)
+	if err != nil {
+		return nil, err
+	}
+	return s.readCachedResponse(ctx, cachePath)
+}
+
+// ImageResponseDecoded behaves like ImageResponse for an already percent-decoded
+// HTTP request path (such as Go's r.URL.Path) so literal characters like "%" and
+// "#" are not double-decoded.
+func (s *Server) ImageResponseDecoded(ctx context.Context, decodedPath string, params Params) (*Response, error) {
+	unprefixed, err := CleanDecodedRequestPath(decodedPath, s.baseURL)
+	if err != nil {
+		return nil, err
+	}
+	cachePath, err := s.makeImageResolved(ctx, unprefixed, decodedPath, params)
+	if err != nil {
+		return nil, err
+	}
+	return s.readCachedResponse(ctx, cachePath)
+}
+
+// ParseStrictQuery strictly parses rawQuery with url.ParseQuery and rejects
+// malformed query strings or duplicate parameter keys (HTTP Parameter Pollution).
+func ParseStrictQuery(rawQuery string) (Params, error) {
+	if rawQuery == "" {
+		return Params{}, nil
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed query string", ErrInvalidPath)
+	}
+	for _, vals := range values {
+		if len(vals) > 1 {
+			return nil, fmt.Errorf("%w: duplicate query parameter", ErrInvalidPath)
+		}
+	}
+	return ParamsFromQuery(values), nil
+}
+
+// ServeHTTP serves GET/HEAD image requests. Query parsing, duplicate-key checks,
+// and constant-time signature verification run BEFORE any path resolution,
+// storage access, or image decoding.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Reject duplicate query parameter keys (prevents HTTP parameter pollution).
-	query := r.URL.Query()
-	for _, vals := range query {
-		if len(vals) > 1 {
-			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
-			return
-		}
+	params, err := ParseStrictQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
 	}
-	params := ParamsFromQuery(query)
 
 	// Verify signature FIRST, before any filesystem or decoding work.
 	if s.signer != nil {
@@ -477,7 +629,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := s.ImageResponse(r.Context(), r.URL.Path, params)
+	resp, err := s.ImageResponseDecoded(r.Context(), r.URL.Path, params)
 	if err != nil {
 		status := HTTPStatusForError(err)
 		http.Error(w, http.StatusText(status), status)

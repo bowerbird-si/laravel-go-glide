@@ -3,6 +3,7 @@ package glide
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 
 	"github.com/bowerbird-si/laravel-go-image"
@@ -11,6 +12,7 @@ import (
 // Default resource limit values enforced before decoding and during manipulation.
 const (
 	DefaultMaxInputBytes          int64   = 32 << 20   // 32 MiB
+	DefaultMaxOutputBytes         int64   = 64 << 20   // 64 MiB
 	DefaultMaxDimension           int     = 8192       // 8192 px per axis
 	DefaultMaxPixels              uint64  = 24_000_000 // 24 megapixels
 	DefaultMaxFrames              int     = 512
@@ -22,11 +24,18 @@ const (
 	DefaultMaxWatermarkPixels     uint64  = 16_000_000 // 16 megapixels
 )
 
-// Limits caps untrusted image inputs, requested output sizes, DPR, blur passes,
-// crop zoom factors, and watermark dimensions before decoding or allocation.
+// DefaultMaxConcurrentRenders returns the default cold-render concurrency bound.
+func DefaultMaxConcurrentRenders() int {
+	return max(4, runtime.NumCPU())
+}
+
+// Limits caps untrusted image inputs, encoded outputs, requested output sizes,
+// DPR, blur passes, crop zoom factors, watermark dimensions, and render concurrency.
 type Limits struct {
 	// MaxInputBytes bounds compressed source bytes read from storage.
 	MaxInputBytes int64
+	// MaxOutputBytes bounds encoded cache bytes written to and served from storage.
+	MaxOutputBytes int64
 	// MaxDimension bounds either width or height for source and output images.
 	MaxDimension int
 	// MaxPixels bounds width * height across frames for source and output images.
@@ -45,12 +54,15 @@ type Limits struct {
 	MaxWatermarkDimension int
 	// MaxWatermarkPixels bounds watermark width * height.
 	MaxWatermarkPixels uint64
+	// MaxConcurrentRenders bounds simultaneous cold image transforms across requests.
+	MaxConcurrentRenders int
 }
 
 // DefaultLimits returns conservative resource limits for untrusted HTTP requests.
 func DefaultLimits() Limits {
 	return Limits{
 		MaxInputBytes:          DefaultMaxInputBytes,
+		MaxOutputBytes:         DefaultMaxOutputBytes,
 		MaxDimension:           DefaultMaxDimension,
 		MaxPixels:              DefaultMaxPixels,
 		MaxFrames:              DefaultMaxFrames,
@@ -60,6 +72,7 @@ func DefaultLimits() Limits {
 		MaxWatermarkInputBytes: DefaultMaxWatermarkInputBytes,
 		MaxWatermarkDimension:  DefaultMaxWatermarkDimension,
 		MaxWatermarkPixels:     DefaultMaxWatermarkPixels,
+		MaxConcurrentRenders:   DefaultMaxConcurrentRenders(),
 	}
 }
 
@@ -68,6 +81,9 @@ func (l Limits) normalize() Limits {
 	d := DefaultLimits()
 	if l.MaxInputBytes == 0 {
 		l.MaxInputBytes = d.MaxInputBytes
+	}
+	if l.MaxOutputBytes == 0 {
+		l.MaxOutputBytes = d.MaxOutputBytes
 	}
 	if l.MaxDimension == 0 {
 		l.MaxDimension = d.MaxDimension
@@ -96,6 +112,9 @@ func (l Limits) normalize() Limits {
 	if l.MaxWatermarkPixels == 0 {
 		l.MaxWatermarkPixels = d.MaxWatermarkPixels
 	}
+	if l.MaxConcurrentRenders == 0 {
+		l.MaxConcurrentRenders = d.MaxConcurrentRenders
+	}
 	return l
 }
 
@@ -104,6 +123,8 @@ func (l Limits) Validate() error {
 	switch {
 	case l.MaxInputBytes <= 0:
 		return fmt.Errorf("%w: MaxInputBytes must be positive", ErrInvalidConfig)
+	case l.MaxOutputBytes <= 0:
+		return fmt.Errorf("%w: MaxOutputBytes must be positive", ErrInvalidConfig)
 	case l.MaxDimension <= 0:
 		return fmt.Errorf("%w: MaxDimension must be positive", ErrInvalidConfig)
 	case l.MaxPixels == 0:
@@ -122,6 +143,8 @@ func (l Limits) Validate() error {
 		return fmt.Errorf("%w: MaxWatermarkDimension must be positive", ErrInvalidConfig)
 	case l.MaxWatermarkPixels == 0:
 		return fmt.Errorf("%w: MaxWatermarkPixels must be positive", ErrInvalidConfig)
+	case l.MaxConcurrentRenders <= 0:
+		return fmt.Errorf("%w: MaxConcurrentRenders must be positive", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -176,7 +199,7 @@ func (l Limits) CheckWatermarkDimensions(w, h int) error {
 	return nil
 }
 
-// ValidateParams enforces size, DPR, blur, crop-zoom, border, and watermark
+// ValidateParams enforces format, size, DPR, crop-zoom, border, and watermark
 // resource caps BEFORE reading or decoding any image bytes.
 func (l Limits) ValidateParams(params Params, maxImageSize int) error {
 	// Validate fm parameter early before touching source or cache filesystems.
@@ -186,12 +209,20 @@ func (l Limits) ValidateParams(params Params, maxImageSize int) error {
 		}
 	}
 
-	// Reject integer-overflowing w or h values early.
-	if rawW := strings.TrimSpace(params["w"]); rawW != "" && isHugeNumeric(rawW) {
-		return fmt.Errorf("%w: width %q exceeds numeric bounds", ErrLimitExceeded, rawW)
+	// Reject overflowing numeric w or h values early (including scientific notation).
+	w, hasW, wOver := parsePHPInt(params["w"])
+	if wOver {
+		return fmt.Errorf("%w: width exceeds numeric bounds", ErrLimitExceeded)
 	}
-	if rawH := strings.TrimSpace(params["h"]); rawH != "" && isHugeNumeric(rawH) {
-		return fmt.Errorf("%w: height %q exceeds numeric bounds", ErrLimitExceeded, rawH)
+	if w <= 0 {
+		hasW = false
+	}
+	h, hasH, hOver := parsePHPInt(params["h"])
+	if hOver {
+		return fmt.Errorf("%w: height exceeds numeric bounds", ErrLimitExceeded)
+	}
+	if h <= 0 {
+		hasH = false
 	}
 
 	// Resolve DPR with configured cap.
@@ -206,33 +237,27 @@ func (l Limits) ValidateParams(params Params, maxImageSize int) error {
 	}
 
 	// Validate explicit w / h before decode (taking maxImageSize into account when both are set).
-	w, hasW := parsePositiveParamInt(params["w"])
-	h, hasH := parsePositiveParamInt(params["h"])
 	if hasW || hasH {
 		ew := float64(w) * dpr
 		eh := float64(h) * dpr
 		if hasW && hasH {
+			if ew > 1e9 || eh > 1e9 {
+				return fmt.Errorf("%w: requested dimensions exceed numeric bounds", ErrLimitExceeded)
+			}
+			rw, rh := phpRound(ew), phpRound(eh)
 			if maxImageSize > 0 {
-				rw, rh := limitDimensions(phpRound(ew), phpRound(eh), maxImageSize)
-				if err := l.CheckDimensions(rw, rh); err != nil {
-					return err
-				}
-			} else {
-				if ew > float64(l.MaxDimension) || eh > float64(l.MaxDimension) {
-					return fmt.Errorf("%w: requested dimensions exceed max dimension %d", ErrLimitExceeded, l.MaxDimension)
-				}
-				if err := l.CheckDimensions(phpRound(ew), phpRound(eh)); err != nil {
-					return err
-				}
+				rw, rh = limitDimensions(rw, rh, maxImageSize)
+			}
+			if err := l.CheckDimensions(rw, rh); err != nil {
+				return err
 			}
 		} else {
-			// Single axis specified; check against MaxDimension when maxImageSize wouldn't shrink it.
 			dim := ew
 			if hasH {
 				dim = eh
 			}
 			if maxImageSize <= 0 && dim > float64(l.MaxDimension) {
-				return fmt.Errorf("%w: requested dimension %d exceeds max dimension %d", ErrLimitExceeded, phpRound(dim), l.MaxDimension)
+				return fmt.Errorf("%w: requested dimension exceeds max dimension %d", ErrLimitExceeded, l.MaxDimension)
 			}
 		}
 	}
@@ -268,7 +293,7 @@ func (l Limits) ValidateParams(params Params, maxImageSize int) error {
 		}
 	}
 
-	// Validate explicit border expand width before decode.
+	// Validate explicit border width before decode.
 	if border := params["border"]; border != "" {
 		parts := strings.Split(border, ",")
 		if bw, ok := parseNumericPositive(parts[0]); ok {
@@ -279,17 +304,12 @@ func (l Limits) ValidateParams(params Params, maxImageSize int) error {
 		}
 	}
 
-	// Validate blur ceiling when explicit numeric blur exceeds MaxBlur.
-	// Values outside [0, 100] are ignored by Glide's Blur manipulator; values in
-	// (MaxBlur, 100] are capped at MaxBlur during execution, and huge values are
-	// already ignored. Wait: if someone explicitly sets MaxBlur < 100 and passes
-	// blur > MaxBlur, capping guarantees bounded CPU without rejecting valid PHP URLs.
 	return nil
 }
 
 func parsePositiveParamInt(s string) (int, bool) {
-	n, ok := parsePHPInt(s)
-	if !ok || n <= 0 {
+	n, ok, over := parsePHPInt(s)
+	if !ok || over || n <= 0 {
 		return 0, false
 	}
 	return n, true
@@ -301,21 +321,4 @@ func parseNumericPositive(s string) (float64, bool) {
 		return 0, false
 	}
 	return v, true
-}
-
-func isHugeNumeric(s string) bool {
-	if s == "" {
-		return false
-	}
-	start := 0
-	if s[0] == '+' {
-		start = 1
-	} else if s[0] == '-' {
-		return false
-	}
-	digits := 0
-	for i := start; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
-		digits++
-	}
-	return digits > 9
 }

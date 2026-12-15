@@ -1,8 +1,12 @@
 package glide_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	stdimage "image"
+	stdcolor "image/color"
+	stdgif "image/gif"
 	"testing"
 
 	"github.com/bowerbird-si/laravel-go-glide"
@@ -254,6 +258,192 @@ func TestManipulatorPipeline(t *testing.T) {
 		}
 		if _, err := api.Run(ctx, srcBytes, glide.Params{"fm": "bogus"}); !errors.Is(err, glide.ErrInvalidFormat) {
 			t.Errorf("fm=bogus err = %v, want ErrInvalidFormat", err)
+		}
+	})
+
+	t.Run("effect-regression-assertions", func(t *testing.T) {
+		// Build a smooth horizontal gradient PNG so contrast, gamma, pixelate, blur, and sharpen
+		// produce measurable pixel changes (catching any accidental no-op).
+		grad, err := image.Create(32, 16)
+		if err != nil {
+			t.Fatalf("Create gradient: %v", err)
+		}
+		for y := 0; y < 16; y++ {
+			for x := 0; x < 32; x++ {
+				v := uint8(x * 8)
+				grad.DrawPixel(x, y, image.ColorRGB(v, v/2+40, 255-v))
+			}
+		}
+		gradPNG, err := grad.ToPNG()
+		if err != nil {
+			t.Fatalf("ToPNG: %v", err)
+		}
+		baseBytes := gradPNG.Bytes()
+
+		sumDiff := func(a, b *image.Image) int {
+			total := 0
+			for y := 0; y < a.Height(); y++ {
+				for x := 0; x < a.Width(); x++ {
+					ca, _ := a.PickColor(x, y)
+					cb, _ := b.PickColor(x, y)
+					ac, bc := ca.Channels(), cb.Channels()
+					for ch := range 3 {
+						d := int(ac[ch]) - int(bc[ch])
+						if d < 0 {
+							d = -d
+						}
+						total += d
+					}
+				}
+			}
+			return total
+		}
+
+		for _, tc := range []struct {
+			name   string
+			params glide.Params
+		}{
+			{"contrast-plus", glide.Params{"con": "40", "fm": "png"}},
+			{"contrast-minus", glide.Params{"con": "-40", "fm": "png"}},
+			{"gamma-bright", glide.Params{"gam": "2.2", "fm": "png"}},
+			{"gamma-dark", glide.Params{"gam": "0.4", "fm": "png"}},
+			{"pixelate-4", glide.Params{"pixel": "4", "fm": "png"}},
+			{"blur-5", glide.Params{"blur": "5", "fm": "png"}},
+			{"sharpen-50", glide.Params{"sharp": "50", "fm": "png"}},
+		} {
+			enc, err := api.Run(ctx, baseBytes, tc.params)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			out, err := image.Read(enc.Bytes())
+			if err != nil {
+				t.Fatalf("%s read: %v", tc.name, err)
+			}
+			if diff := sumDiff(grad, out); diff == 0 {
+				t.Errorf("%s produced zero pixel difference from unmodified source", tc.name)
+			}
+		}
+
+		// Pixelate=4 must produce uniform pixels inside a 4x4 block.
+		pixEnc, err := api.Run(ctx, baseBytes, glide.Params{"pixel": "4", "fm": "png"})
+		if err != nil {
+			t.Fatalf("pixel=4: %v", err)
+		}
+		pixImg, _ := image.Read(pixEnc.Bytes())
+		c0, _ := pixImg.PickColor(4, 4)
+		c1, _ := pixImg.PickColor(7, 7)
+		if c0 != c1 {
+			t.Errorf("pixel=4 block (4,4)=%+v != (7,7)=%+v", c0, c1)
+		}
+	})
+
+	t.Run("scientific-width-and-max-image-size-clamping", func(t *testing.T) {
+		// Scientific notation w=2e1 must resolve to 20 (matching PHP (int)"2e1" == 20).
+		encSci, err := api.Run(ctx, srcBytes, glide.Params{"w": "2e1", "fm": "png"})
+		if err != nil {
+			t.Fatalf("w=2e1: %v", err)
+		}
+		outSci, _ := image.Read(encSci.Bytes())
+		if outSci.Width() != 20 {
+			t.Fatalf("w=2e1 width = %d, want 20", outSci.Width())
+		}
+
+		// 100x1 with MaxImageSize=10 must never exceed area 10 even when short axis clamps to 1.
+		capped := glide.NewAPI(nil, glide.DefaultManipulators(10, nil, "", limits), limits, 10)
+		encCap, err := capped.Run(ctx, srcBytes, glide.Params{"w": "100", "h": "1", "fit": "stretch", "fm": "png"})
+		if err != nil {
+			t.Fatalf("100x1 max=10: %v", err)
+		}
+		outCap, _ := image.Read(encCap.Bytes())
+		if outCap.Width()*outCap.Height() > 10 {
+			t.Fatalf("100x1 with MaxImageSize=10 produced %dx%d (area %d > 10)", outCap.Width(), outCap.Height(), outCap.Width()*outCap.Height())
+		}
+
+		// Expanding border exceeding MaxImageSize must be rejected.
+		if _, err := capped.Run(ctx, srcBytes, glide.Params{"w": "2", "h": "2", "fit": "stretch", "border": "5,ff0000,expand", "fm": "png"}); !errors.Is(err, glide.ErrLimitExceeded) {
+			t.Fatalf("border expand over MaxImageSize err = %v, want ErrLimitExceeded", err)
+		}
+	})
+
+	t.Run("pjpg-writes-baseline-sof0", func(t *testing.T) {
+		enc, err := api.Run(ctx, srcBytes, glide.Params{"fm": "pjpg"})
+		if err != nil {
+			t.Fatalf("fm=pjpg: %v", err)
+		}
+		data := enc.Bytes()
+		hasSOF0 := false
+		hasSOF2 := false
+		for i := 0; i+1 < len(data); i++ {
+			if data[i] == 0xFF {
+				if data[i+1] == 0xC0 {
+					hasSOF0 = true
+				}
+				if data[i+1] == 0xC2 {
+					hasSOF2 = true
+				}
+			}
+		}
+		if !hasSOF0 || hasSOF2 {
+			t.Fatalf("fm=pjpg JPEG markers: SOF0=%v SOF2=%v, want baseline SOF0=true SOF2=false", hasSOF0, hasSOF2)
+		}
+	})
+
+	t.Run("animated-gif-preserves-frames-delays-and-loop", func(t *testing.T) {
+		pal := stdcolor.Palette{
+			stdcolor.RGBA{220, 40, 40, 255},
+			stdcolor.RGBA{40, 200, 40, 255},
+			stdcolor.RGBA{40, 40, 220, 255},
+		}
+		f0 := stdimage.NewPaletted(stdimage.Rect(0, 0, 16, 16), pal)
+		f1 := stdimage.NewPaletted(stdimage.Rect(0, 0, 16, 16), pal)
+		for y := 0; y < 16; y++ {
+			for x := 0; x < 16; x++ {
+				if x < 8 {
+					f0.SetColorIndex(x, y, 0)
+					f1.SetColorIndex(x, y, 1)
+				} else {
+					f0.SetColorIndex(x, y, 2)
+					f1.SetColorIndex(x, y, 0)
+				}
+			}
+		}
+		var buf bytes.Buffer
+		if err := stdgif.EncodeAll(&buf, &stdgif.GIF{
+			Image:     []*stdimage.Paletted{f0, f1},
+			Delay:     []int{12, 25},
+			LoopCount: 3,
+		}); err != nil {
+			t.Fatalf("EncodeAll: %v", err)
+		}
+		animBytes := buf.Bytes()
+
+		for _, tc := range []struct {
+			name   string
+			params glide.Params
+		}{
+			{"gam", glide.Params{"gam": "1.8", "fm": "gif"}},
+			{"sharp", glide.Params{"sharp": "40", "fm": "gif"}},
+			{"pixel", glide.Params{"pixel": "4", "fm": "gif"}},
+			{"bri-con", glide.Params{"bri": "10", "con": "20", "fm": "gif"}},
+			{"blur", glide.Params{"blur": "2", "fm": "gif"}},
+		} {
+			enc, err := api.Run(ctx, animBytes, tc.params)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			decoded, err := stdgif.DecodeAll(bytes.NewReader(enc.Bytes()))
+			if err != nil {
+				t.Fatalf("%s decode: %v", tc.name, err)
+			}
+			if len(decoded.Image) != 2 {
+				t.Errorf("%s frame count = %d, want 2", tc.name, len(decoded.Image))
+			}
+			if len(decoded.Delay) != 2 || decoded.Delay[0] != 12 || decoded.Delay[1] != 25 {
+				t.Errorf("%s delays = %v, want [12 25]", tc.name, decoded.Delay)
+			}
+			if decoded.LoopCount != 3 {
+				t.Errorf("%s loopCount = %d, want 3", tc.name, decoded.LoopCount)
+			}
 		}
 	})
 }

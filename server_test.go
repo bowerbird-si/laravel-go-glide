@@ -2,20 +2,27 @@ package glide_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bowerbird-si/laravel-go-glide"
+	"github.com/bowerbird-si/laravel-go-image"
 )
 
 func TestServerCachePathsPHPParity(t *testing.T) {
 	src := glide.NewMemoryFilesystem()
 	cache := glide.NewMemoryFilesystem()
 
-	srv, err := glide.NewServer(glide.ServerConfig{Source: src, Cache: cache})
+	srv, err := glide.NewServer(glide.ServerConfig{
+		Source:            src,
+		Cache:             cache,
+		UnscopedCachePath: true,
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -41,6 +48,7 @@ func TestServerCachePathsPHPParity(t *testing.T) {
 	srvFlat, err := glide.NewServer(glide.ServerConfig{
 		Source:              src,
 		Cache:               cache,
+		UnscopedCachePath:   true,
 		GroupCacheInFolders: glide.Bool(false),
 	})
 	if err != nil {
@@ -55,6 +63,7 @@ func TestServerCachePathsPHPParity(t *testing.T) {
 	srvExt, err := glide.NewServer(glide.ServerConfig{
 		Source:                  src,
 		Cache:                   cache,
+		UnscopedCachePath:       true,
 		CacheWithFileExtensions: true,
 		Presets: map[string]glide.Params{
 			"gif":  {"fm": "gif"},
@@ -69,6 +78,184 @@ func TestServerCachePathsPHPParity(t *testing.T) {
 	}
 	if got, err := srvExt.CachePath("image.jpg", glide.Params{"p": "pjpg"}); err != nil || got != "image.jpg/58b79a7735b61b0d.jpg" {
 		t.Fatalf("preset pjpg = %q, err=%v", got, err)
+	}
+	// Non-raster source extension must not leak into cache suffix; falls back to .jpg.
+	if got, err := srvExt.CachePath("upload.html", nil); err != nil || !strings.HasSuffix(got, ".jpg") {
+		t.Fatalf("non-raster extension cache path = %q, err=%v, want .jpg suffix", got, err)
+	}
+}
+
+func TestServerCacheHitSkipsSourceAndCustomCachePathFunc(t *testing.T) {
+	ctx := context.Background()
+	src := &countingFS{Filesystem: glide.NewMemoryFilesystem()}
+	cache := glide.NewMemoryFilesystem()
+	if err := src.Filesystem.Write(ctx, "cat.png", makeSyntheticPNG(t, 40, 20)); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	callbackCalls := 0
+	srv, err := glide.NewServer(glide.ServerConfig{
+		Source:          src,
+		Cache:           cache,
+		CachePathPrefix: "thumbs",
+		CacheNamespace:  "tenant-a",
+		CachePathFunc: func(_ *glide.Server, imagePath string, params glide.Params) (string, error) {
+			callbackCalls++
+			return imagePath + "/custom-" + params["w"], nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	cp1, err := srv.MakeImage(ctx, "cat.png", glide.Params{"w": "20", "fm": "png"})
+	if err != nil {
+		t.Fatalf("MakeImage 1: %v", err)
+	}
+	if callbackCalls == 0 || !strings.HasPrefix(cp1, "thumbs/tenant-a/") || !strings.HasSuffix(cp1, "/cat.png/custom-20") {
+		t.Fatalf("custom cache path = %q (calls=%d)", cp1, callbackCalls)
+	}
+	readsAfterCold := src.reads.Load()
+	if readsAfterCold == 0 {
+		t.Fatal("expected cold render to read source")
+	}
+
+	// Second call must hit cache and perform ZERO source reads.
+	cp2, err := srv.MakeImage(ctx, "cat.png", glide.Params{"w": "20", "fm": "png"})
+	if err != nil || cp2 != cp1 {
+		t.Fatalf("MakeImage 2 = (%q, %v), want %q", cp2, err, cp1)
+	}
+	if src.reads.Load() != readsAfterCold {
+		t.Fatalf("cache hit still touched source: before=%d after=%d", readsAfterCold, src.reads.Load())
+	}
+
+	// DeleteCache must refuse to delete the namespace root when CachePathFunc returns a flat filename.
+	srvRootAttempt, err := glide.NewServer(glide.ServerConfig{
+		Source:          src,
+		Cache:           cache,
+		CachePathPrefix: "thumbs",
+		CacheNamespace:  "tenant-a",
+		CachePathFunc: func(_ *glide.Server, _ string, _ glide.Params) (string, error) {
+			return "flatfile", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer root attempt: %v", err)
+	}
+	if err := srvRootAttempt.DeleteCache(ctx, "cat.png"); !errors.Is(err, glide.ErrInvalidPath) {
+		t.Fatalf("DeleteCache on namespace root err = %v, want ErrInvalidPath", err)
+	}
+}
+
+func TestServerOutputLimitSeparateFromInputLimit(t *testing.T) {
+	ctx := context.Background()
+	src := glide.NewMemoryFilesystem()
+	cache := glide.NewMemoryFilesystem()
+
+	// Create a small synthetic JPEG (~600 bytes) that expands into a larger PNG (~1500+ bytes).
+	canvas, _ := image.Create(48, 48)
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 48; x++ {
+			canvas.DrawPixel(x, y, image.ColorRGB(uint8(x*5), uint8(y*5), uint8((x+y)*2)))
+		}
+	}
+	jpgEnc, err := canvas.ToJPEG(40)
+	if err != nil {
+		t.Fatalf("ToJPEG: %v", err)
+	}
+	if err := src.Write(ctx, "small.jpg", jpgEnc.Bytes()); err != nil {
+		t.Fatalf("write small.jpg: %v", err)
+	}
+
+	// MaxInputBytes tightly caps input (just above JPEG size), while MaxOutputBytes allows larger PNG.
+	limits := glide.DefaultLimits()
+	limits.MaxInputBytes = int64(len(jpgEnc.Bytes()) + 64)
+	limits.MaxOutputBytes = 64 * 1024
+
+	srv, err := glide.NewServer(glide.ServerConfig{
+		Source: src,
+		Cache:  cache,
+		Limits: limits,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	resp, err := srv.ImageResponse(ctx, "small.jpg", glide.Params{"fm": "png"})
+	if err != nil {
+		t.Fatalf("ImageResponse failed with tight MaxInputBytes: %v", err)
+	}
+	if resp.ContentType != "image/png" || int64(len(resp.Body)) <= limits.MaxInputBytes {
+		t.Fatalf("expected PNG larger than MaxInputBytes (%d), got %s (%d bytes)", limits.MaxInputBytes, resp.ContentType, len(resp.Body))
+	}
+	if _, err := srv.ImageAsBase64(ctx, "small.jpg", glide.Params{"fm": "png"}); err != nil {
+		t.Fatalf("ImageAsBase64 failed with tight MaxInputBytes: %v", err)
+	}
+
+	// Tight MaxOutputBytes must reject BEFORE writing to cache.
+	tightOut := glide.DefaultLimits()
+	tightOut.MaxOutputBytes = 128
+	srvTight, err := glide.NewServer(glide.ServerConfig{
+		Source: src,
+		Cache:  glide.NewMemoryFilesystem(),
+		Limits: tightOut,
+	})
+	if err != nil {
+		t.Fatalf("NewServer tight output: %v", err)
+	}
+	if _, err := srvTight.MakeImage(ctx, "small.jpg", glide.Params{"fm": "png"}); !errors.Is(err, glide.ErrLimitExceeded) {
+		t.Fatalf("tight MaxOutputBytes err = %v, want ErrLimitExceeded", err)
+	}
+	cached, _ := srvTight.CacheFileExists(ctx, "small.jpg", glide.Params{"fm": "png"})
+	if cached {
+		t.Fatal("oversized output was written to cache")
+	}
+}
+
+func TestServerCoalescesConcurrentColdRenders(t *testing.T) {
+	ctx := context.Background()
+	src := &countingFS{Filesystem: glide.NewMemoryFilesystem()}
+	cache := glide.NewMemoryFilesystem()
+	if err := src.Filesystem.Write(ctx, "cat.png", makeSyntheticPNG(t, 40, 20)); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	coord := glide.NewRenderCoordinator(2)
+	srv1, err := glide.NewServer(glide.ServerConfig{
+		Source:         src,
+		Cache:          cache,
+		CacheNamespace: "shared-render",
+		Coordinator:    coord,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	start := make(chan struct{})
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := srv1.MakeImage(ctx, "cat.png", glide.Params{"w": "20", "blur": "4", "fm": "png"})
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent MakeImage error: %v", err)
+		}
+	}
+	// CountingFS increments once for FileExists and once for Read = 2 total ops for a single cold render.
+	if got := src.reads.Load(); got != 2 {
+		t.Fatalf("expected coalesced single cold render (2 source ops), got %d", got)
 	}
 }
 

@@ -63,7 +63,7 @@ func DefaultManipulators(maxImageSize int, watermarks Filesystem, watermarksPath
 			Limits:               normLimits,
 		},
 		BackgroundManipulator{},
-		BorderManipulator{Limits: normLimits},
+		BorderManipulator{Limits: normLimits, MaxImageSize: maxImageSize},
 	}
 }
 

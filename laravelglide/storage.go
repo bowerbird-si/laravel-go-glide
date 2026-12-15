@@ -6,26 +6,29 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
-	"path"
-	"strings"
 
 	"github.com/bowerbird-si/laravel-go-glide"
 	"go.laravel.com/storage"
 )
 
-// StorageFilesystem adapts a Laravel for Go *storage.Disk to glide.Filesystem.
+// StorageFilesystem adapts a Laravel for Go *storage.Disk to glide.Filesystem
+// and implements glide.ScopedFilesystem for automatic cache isolation.
 type StorageFilesystem struct {
-	disk *storage.Disk
+	disk    *storage.Disk
+	scopeID string
 }
 
-// NewStorageFilesystem wraps disk as a glide.Filesystem.
-func NewStorageFilesystem(disk *storage.Disk) (*StorageFilesystem, error) {
+// NewStorageFilesystem wraps disk as a glide.Filesystem with the given scopeID
+// identifying the underlying disk configuration for cache isolation.
+func NewStorageFilesystem(disk *storage.Disk, scopeID string) (*StorageFilesystem, error) {
 	if disk == nil {
 		return nil, fmt.Errorf("%w: storage disk must not be nil", glide.ErrInvalidConfig)
 	}
-	return &StorageFilesystem{disk: disk}, nil
+	return &StorageFilesystem{disk: disk, scopeID: scopeID}, nil
 }
+
+// ScopeID identifies the backing Laravel storage disk for cache isolation.
+func (s *StorageFilesystem) ScopeID() string { return s.scopeID }
 
 // FileExists reports whether clean path p exists on the underlying storage disk.
 func (s *StorageFilesystem) FileExists(ctx context.Context, p string) (bool, error) {
@@ -102,7 +105,8 @@ func (s *StorageFilesystem) DeleteDirectory(ctx context.Context, p string) error
 	return nil
 }
 
-// Stat returns size, detected MIME type, and last modification time for p.
+// Stat returns size, magic-sniffed safe raster MIME type, and last modification
+// time for p. It never trusts extension-derived storage ContentType metadata.
 func (s *StorageFilesystem) Stat(ctx context.Context, p string) (glide.FileMeta, error) {
 	clean, err := glide.CleanRelativePath(p)
 	if err != nil {
@@ -119,52 +123,22 @@ func (s *StorageFilesystem) Stat(ctx context.Context, p string) (glide.FileMeta,
 		return glide.FileMeta{}, fmt.Errorf("%w: stat %q: %v", glide.ErrFilesystem, clean, err)
 	}
 
-	mime := meta.ContentType
-	// Sniff magic bytes when extensionless cache files have no or generic ContentType.
-	if mime == "" || !strings.HasPrefix(mime, "image/") {
-		if f, err := s.disk.ReadStream(ctx, clean); err == nil {
-			var head [512]byte
-			n, _ := io.ReadFull(f, head[:])
-			_ = f.Close()
-			mime = sniffImageMime(head[:n], path.Ext(clean))
+	// Always sniff actual raster magic bytes; never trust extension-derived ContentType.
+	f, err := s.disk.ReadStream(ctx, clean)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return glide.FileMeta{}, fmt.Errorf("%w: %s", glide.ErrFileNotFound, clean)
 		}
+		return glide.FileMeta{}, fmt.Errorf("%w: sniff %q: %v", glide.ErrFilesystem, clean, err)
 	}
-	if mime == "" {
-		mime = "application/octet-stream"
-	}
+	var head [32]byte
+	n, _ := io.ReadFull(f, head[:])
+	_ = f.Close()
 
+	mime, _ := glide.DetectSafeRasterMIME(head[:n])
 	return glide.FileMeta{
 		Size:         meta.Size,
 		MimeType:     mime,
 		LastModified: meta.LastModified.UTC(),
 	}, nil
-}
-
-func sniffImageMime(head []byte, ext string) string {
-	if len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP" {
-		return "image/webp"
-	}
-	if len(head) >= 4 && ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) ||
-		(head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42)) {
-		return "image/tiff"
-	}
-	if len(head) > 0 {
-		if detected := http.DetectContentType(head); strings.HasPrefix(detected, "image/") {
-			return detected
-		}
-	}
-	switch strings.ToLower(strings.TrimPrefix(ext, ".")) {
-	case "jpg", "jpeg", "pjpg":
-		return "image/jpeg"
-	case "png":
-		return "image/png"
-	case "gif":
-		return "image/gif"
-	case "webp":
-		return "image/webp"
-	case "tiff", "tif":
-		return "image/tiff"
-	default:
-		return "application/octet-stream"
-	}
 }

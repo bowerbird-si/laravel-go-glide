@@ -1,6 +1,8 @@
 package glide
 
 import (
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -26,7 +28,6 @@ func FuzzCleanRequestPath(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// Any accepted path must also pass CleanRelativePath with no traversal.
 		if _, err := CleanRelativePath(cleaned); err != nil {
 			t.Fatalf("CleanRequestPath(%q, %q) returned %q which failed CleanRelativePath: %v", raw, baseURL, cleaned, err)
 		}
@@ -96,25 +97,76 @@ func FuzzValidateRequest(f *testing.F) {
 		path, w, fit, sig string
 	}{
 		{"image.jpg", "100", "contain", "9978a40f1fc75fa64ac92ea9baf16ff3"},
-		{"/image.jpg", "200", "crop-50-50-2", ""},
+		{"/img/photo 100%.png", "200", "crop-50-50-2", ""},
+		{"photo #1.png", "50", "cover", "deadbeef"},
 		{"../etc/passwd", "100", "fill", "deadbeef"},
 		{"a\x00b", "1", "max", "0000"},
 	}
 	for _, s := range seeds {
 		f.Add(s.path, s.w, s.fit, s.sig)
 	}
-	sig, _ := NewSignature("example-key")
 	hmacSig, _ := NewHMACSignature("example-key")
+	md5Sig, _ := NewLegacyMD5Signature("example-key")
+	builder := NewURLBuilder("/img", hmacSig)
+
 	f.Fuzz(func(t *testing.T, p, w, fit, provided string) {
 		params := Params{"w": w, "fit": fit, "s": provided}
-		_ = sig.ValidateRequest(p, params)
 		_ = hmacSig.ValidateRequest(p, params)
+		_ = md5Sig.ValidateRequest(p, params)
+
+		// Positive and tamper properties for control-char-free inputs.
+		if !hasControlOrNull(p) && !hasControlOrNull(w) && !hasControlOrNull(fit) {
+			for _, signer := range []*Signature{hmacSig, md5Sig} {
+				signed := signer.AddSignature(p, Params{"w": w, "fit": fit})
+				if err := signer.ValidateRequest(p, signed); err != nil {
+					t.Fatalf("freshly signed request failed validation: %v", err)
+				}
+				tampered := signed.Clone()
+				if strings.HasPrefix(tampered["s"], "0") {
+					tampered["s"] = "1" + tampered["s"][1:]
+				} else {
+					tampered["s"] = "0" + tampered["s"][1:]
+				}
+				if err := signer.ValidateRequest(p, tampered); err == nil {
+					t.Fatalf("tampered signature passed validation")
+				}
+			}
+		}
+
+		// URLBuilder -> url.Parse -> signature + storage path round-trip property.
+		rawURL, err := builder.GetURL(p, Params{"w": w, "fit": fit})
+		if err != nil {
+			return
+		}
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatalf("GetURL(%q) produced unparseable URL %q: %v", p, rawURL, err)
+		}
+		if parsed.Host != "" || parsed.Fragment != "" {
+			t.Fatalf("root-relative GetURL(%q) leaked host/fragment in %q", p, rawURL)
+		}
+		qParams, err := ParseStrictQuery(parsed.RawQuery)
+		if err != nil {
+			t.Fatalf("GetURL(%q) produced invalid query %q: %v", p, parsed.RawQuery, err)
+		}
+		if err := hmacSig.ValidateRequest(parsed.Path, qParams); err != nil {
+			t.Fatalf("round-trip signature validation failed for %q -> %q: %v", p, rawURL, err)
+		}
+		gotStorage, err := CleanDecodedRequestPath(parsed.Path, "img")
+		if err != nil {
+			t.Fatalf("round-trip decoded path rejected for %q -> %q: %v", p, parsed.Path, err)
+		}
+		wantStorage, _ := CleanRelativePath(strings.Trim(p, "/"))
+		if gotStorage != wantStorage {
+			t.Fatalf("round-trip storage key mismatch: got %q, want %q (url=%q)", gotStorage, wantStorage, rawURL)
+		}
 	})
 }
 
 func FuzzValidateParams(f *testing.F) {
 	f.Add("100", "100", "2", "crop-50-50-2", "10", "50", "10,ff0000,expand", "jpg")
 	f.Add("999999999999", "100", "8", "crop-50-50-99", "99999", "100", "99999,fff,expand", "invalid")
+	f.Add("2e1", "1", "1", "stretch", "", "", "", "png")
 	limits := DefaultLimits()
 	f.Fuzz(func(t *testing.T, w, h, dpr, fit, markw, blur, border, fm string) {
 		params := Params{
@@ -127,7 +179,17 @@ func FuzzValidateParams(f *testing.F) {
 			"border": border,
 			"fm":     fm,
 		}
+		if err := limits.ValidateParams(params, 4_000_000); err == nil {
+			pw, hasW := parsePositiveParamInt(w)
+			ph, hasH := parsePositiveParamInt(h)
+			if hasW && hasH {
+				d := resolveDPR(dpr, limits.MaxDPR)
+				rw, rh := limitDimensions(phpRound(float64(pw)*d), phpRound(float64(ph)*d), 4_000_000)
+				if int64(rw)*int64(rh) > 4_000_000 {
+					t.Fatalf("limited area %dx%d exceeds 4_000_000", rw, rh)
+				}
+			}
+		}
 		_ = limits.ValidateParams(params, 0)
-		_ = limits.ValidateParams(params, 4_000_000)
 	})
 }

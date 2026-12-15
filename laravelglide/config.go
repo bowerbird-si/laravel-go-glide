@@ -20,6 +20,8 @@ type Config struct {
 	CacheDisk string
 	// CachePathPrefix prepends a relative subdirectory inside CacheDisk (default "glide-cache").
 	CachePathPrefix string
+	// CacheNamespace optionally adds an explicit isolation namespace under CachePathPrefix.
+	CacheNamespace string
 	// WatermarksDisk names an optional dedicated disk for watermark images (empty disables watermarks).
 	WatermarksDisk string
 	// WatermarksPathPrefix prepends a relative subdirectory inside WatermarksDisk.
@@ -44,11 +46,11 @@ type Config struct {
 	Presets map[string]glide.Params
 	// GroupCacheInFolders groups cached variants under "<sourcePath>/<hash>" (default true).
 	GroupCacheInFolders bool
-	// CacheWithFileExtensions appends ".<ext>" to cache filenames (default false).
+	// CacheWithFileExtensions appends a safe raster ".<ext>" suffix to cache filenames (default false).
 	CacheWithFileExtensions bool
-	// MaxImageSize caps output width*height proportionally when positive (0 disables).
+	// MaxImageSize caps output width*height (including expanded borders) when positive (0 disables).
 	MaxImageSize int
-	// Limits caps input sizes, output dimensions, pixels, DPR, blur, crop zoom, and watermarks.
+	// Limits caps input/output bytes, dimensions, pixels, DPR, blur, crop zoom, watermarks, and concurrency.
 	Limits glide.Limits
 }
 
@@ -88,6 +90,9 @@ func (c Config) Validate() error {
 	if _, err := glide.CleanPrefix(c.CachePathPrefix); err != nil {
 		return fmt.Errorf("invalid CachePathPrefix: %w", err)
 	}
+	if _, err := glide.CleanPrefix(c.CacheNamespace); err != nil {
+		return fmt.Errorf("invalid CacheNamespace: %w", err)
+	}
 	if _, err := glide.CleanPrefix(c.WatermarksPathPrefix); err != nil {
 		return fmt.Errorf("invalid WatermarksPathPrefix: %w", err)
 	}
@@ -116,6 +121,7 @@ func (c *Config) readFrom(env *config.Env) error {
 	c.SourcePathPrefix = env.String("GLIDE_SOURCE_PATH_PREFIX", c.SourcePathPrefix)
 	c.CacheDisk = env.String("GLIDE_CACHE_DISK", c.CacheDisk)
 	c.CachePathPrefix = env.String("GLIDE_CACHE_PATH_PREFIX", c.CachePathPrefix)
+	c.CacheNamespace = env.String("GLIDE_CACHE_NAMESPACE", c.CacheNamespace)
 	c.WatermarksDisk = env.String("GLIDE_WATERMARKS_DISK", c.WatermarksDisk)
 	c.WatermarksPathPrefix = env.String("GLIDE_WATERMARKS_PATH_PREFIX", c.WatermarksPathPrefix)
 	c.BaseURL = env.String("GLIDE_BASE_URL", c.BaseURL)
@@ -145,10 +151,14 @@ func (c *Config) readFrom(env *config.Env) error {
 	c.Limits.MaxInputBytes = env.Value("GLIDE_MAX_INPUT_BYTES", c.Limits.MaxInputBytes, func(raw string) (int64, error) {
 		return strconv.ParseInt(raw, 10, 64)
 	})
+	c.Limits.MaxOutputBytes = env.Value("GLIDE_MAX_OUTPUT_BYTES", c.Limits.MaxOutputBytes, func(raw string) (int64, error) {
+		return strconv.ParseInt(raw, 10, 64)
+	})
 	c.Limits.MaxBlur = env.Int("GLIDE_MAX_BLUR", c.Limits.MaxBlur)
 	c.Limits.MaxDPR = env.Value("GLIDE_MAX_DPR", c.Limits.MaxDPR, func(raw string) (float64, error) {
 		return strconv.ParseFloat(raw, 64)
 	})
+	c.Limits.MaxConcurrentRenders = env.Int("GLIDE_MAX_CONCURRENT_RENDERS", c.Limits.MaxConcurrentRenders)
 
 	if err := env.Err(); err != nil {
 		return err

@@ -1,6 +1,9 @@
 package glide_test
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 
 	"github.com/bowerbird-si/laravel-go-glide"
@@ -45,17 +48,30 @@ func TestSignaturePHPParityVectors(t *testing.T) {
 }
 
 func TestHMACSignature(t *testing.T) {
-	sig, err := glide.NewHMACSignature("super-secret-key")
+	sig, err := glide.NewSignature("super-secret-key")
 	if err != nil {
-		t.Fatalf("NewHMACSignature: %v", err)
+		t.Fatalf("NewSignature: %v", err)
 	}
 	if sig.Algorithm() != glide.AlgorithmHMACSHA256 {
-		t.Fatalf("Algorithm = %v, want HMACSHA256", sig.Algorithm())
+		t.Fatalf("NewSignature Algorithm = %v, want HMACSHA256", sig.Algorithm())
 	}
 
+	factorySig, err := glide.SignatureFactoryCreate("super-secret-key")
+	if err != nil {
+		t.Fatalf("SignatureFactoryCreate: %v", err)
+	}
+	if factorySig.Algorithm() != glide.AlgorithmHMACSHA256 {
+		t.Fatalf("SignatureFactoryCreate Algorithm = %v, want HMACSHA256", factorySig.Algorithm())
+	}
+
+	// Verify exact HMAC-SHA256 vector so reverting default to MD5 fails immediately.
+	mac := hmac.New(sha256.New, []byte("super-secret-key"))
+	mac.Write([]byte("photos/cat.jpg?h=100&w=200"))
+	wantHex := hex.EncodeToString(mac.Sum(nil))
+
 	signed := sig.AddSignature("/photos/cat.jpg", glide.Params{"w": "200", "h": "100"})
-	if len(signed["s"]) != 64 {
-		t.Fatalf("HMAC-SHA256 hex length = %d, want 64", len(signed["s"]))
+	if signed["s"] != wantHex {
+		t.Fatalf("HMAC-SHA256 signature = %q, want %q", signed["s"], wantHex)
 	}
 	if err := sig.ValidateRequest("photos/cat.jpg", signed); err != nil {
 		t.Fatalf("ValidateRequest: %v", err)

@@ -6,17 +6,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var tempFileSeq atomic.Uint64
+var (
+	tempFileSeq atomic.Uint64
+	memFSSeq    atomic.Uint64
+)
 
 // FileMeta describes a stored file's size, MIME type, and last modification time.
 type FileMeta struct {
@@ -40,11 +43,41 @@ type Filesystem interface {
 	Stat(ctx context.Context, path string) (FileMeta, error)
 }
 
+// ScopedFilesystem is optionally implemented by Filesystem types that can
+// identify their underlying storage root/disk for automatic cache isolation
+// when multiple servers share a cache filesystem.
+type ScopedFilesystem interface {
+	ScopeID() string
+}
+
+// DetectSafeRasterMIME inspects magic header bytes and returns a safe raster
+// image MIME type (image/jpeg, image/png, image/gif, image/webp, or image/tiff).
+// It never trusts filename extensions and rejects SVG, HTML, and unknown bytes.
+func DetectSafeRasterMIME(head []byte) (string, bool) {
+	switch {
+	case len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF:
+		return "image/jpeg", true
+	case len(head) >= 8 &&
+		head[0] == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G' &&
+		head[4] == 0x0D && head[5] == 0x0A && head[6] == 0x1A && head[7] == 0x0A:
+		return "image/png", true
+	case len(head) >= 6 && (string(head[:6]) == "GIF87a" || string(head[:6]) == "GIF89a"):
+		return "image/gif", true
+	case len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP":
+		return "image/webp", true
+	case len(head) >= 4 && ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) ||
+		(head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42)):
+		return "image/tiff", true
+	default:
+		return "", false
+	}
+}
+
 // LocalFilesystem stores and reads files inside a single root directory using
 // os.Root so symlinks and traversal attempts cannot escape the configured directory.
 type LocalFilesystem struct {
-	rootPath string
-	root     *os.Root
+	scopeID string
+	root    *os.Root
 }
 
 // NewLocalFilesystem opens rootDir with os.OpenRoot for confined local storage.
@@ -52,12 +85,19 @@ func NewLocalFilesystem(rootDir string) (*LocalFilesystem, error) {
 	if rootDir == "" {
 		return nil, fmt.Errorf("%w: local filesystem root must not be empty", ErrInvalidConfig)
 	}
-	root, err := os.OpenRoot(rootDir)
+	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open root %q: %v", ErrFilesystem, rootDir, err)
+		return nil, fmt.Errorf("%w: resolve root %q: %v", ErrFilesystem, rootDir, err)
 	}
-	return &LocalFilesystem{rootPath: rootDir, root: root}, nil
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open root %q: %v", ErrFilesystem, absRoot, err)
+	}
+	return &LocalFilesystem{scopeID: "local:" + filepath.Clean(absRoot), root: root}, nil
 }
+
+// ScopeID identifies this local root directory for cache isolation.
+func (l *LocalFilesystem) ScopeID() string { return l.scopeID }
 
 // Close closes the underlying os.Root directory handle.
 func (l *LocalFilesystem) Close() error {
@@ -136,7 +176,6 @@ func (l *LocalFilesystem) Write(_ context.Context, p string, data []byte) error 
 		}
 	}
 
-	// Write to a sibling temp file then rename inside the same root for atomicity.
 	tmpName := fmt.Sprintf("%s.tmp-%d-%d", clean, time.Now().UnixNano(), tempFileSeq.Add(1))
 	f, err := l.root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
@@ -221,7 +260,7 @@ func (l *LocalFilesystem) removeAll(rel string) error {
 	return nil
 }
 
-// Stat returns size, detected MIME type, and modification time for p.
+// Stat returns size, magic-sniffed raster MIME type, and modification time for p.
 func (l *LocalFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 	clean, err := CleanRelativePath(p)
 	if err != nil {
@@ -243,9 +282,9 @@ func (l *LocalFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 	if !info.Mode().IsRegular() {
 		return FileMeta{}, fmt.Errorf("%w: %s is not a regular file", ErrFileNotFound, clean)
 	}
-	var head [512]byte
+	var head [32]byte
 	n, _ := io.ReadFull(f, head[:])
-	mime := detectImageMimeType(head[:n], filepath.Ext(clean))
+	mime, _ := DetectSafeRasterMIME(head[:n])
 	return FileMeta{
 		Size:         info.Size(),
 		MimeType:     mime,
@@ -256,6 +295,7 @@ func (l *LocalFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 // MemoryFilesystem is a concurrency-safe in-memory Filesystem implementation
 // useful for tests, examples, and ephemeral caches.
 type MemoryFilesystem struct {
+	id    uint64
 	mu    sync.RWMutex
 	files map[string]memEntry
 }
@@ -265,9 +305,17 @@ type memEntry struct {
 	modTime time.Time
 }
 
-// NewMemoryFilesystem creates an empty in-memory Filesystem.
+// NewMemoryFilesystem creates an empty in-memory Filesystem with a unique scope ID.
 func NewMemoryFilesystem() *MemoryFilesystem {
-	return &MemoryFilesystem{files: make(map[string]memEntry)}
+	return &MemoryFilesystem{
+		id:    memFSSeq.Add(1),
+		files: make(map[string]memEntry),
+	}
+}
+
+// ScopeID identifies this in-memory store instance for cache isolation.
+func (m *MemoryFilesystem) ScopeID() string {
+	return "mem:" + strconv.FormatUint(m.id, 10)
 }
 
 // FileExists reports whether p exists in the memory store.
@@ -333,7 +381,7 @@ func (m *MemoryFilesystem) DeleteDirectory(_ context.Context, p string) error {
 	return nil
 }
 
-// Stat returns size, detected MIME type, and modification time for p.
+// Stat returns size, magic-sniffed raster MIME type, and modification time for p.
 func (m *MemoryFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 	clean, err := CleanRelativePath(p)
 	if err != nil {
@@ -346,58 +394,13 @@ func (m *MemoryFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 		return FileMeta{}, fmt.Errorf("%w: %s", ErrFileNotFound, clean)
 	}
 	head := entry.data
-	if len(head) > 512 {
-		head = head[:512]
+	if len(head) > 32 {
+		head = head[:32]
 	}
+	mime, _ := DetectSafeRasterMIME(head)
 	return FileMeta{
 		Size:         int64(len(entry.data)),
-		MimeType:     detectImageMimeType(head, path.Ext(clean)),
+		MimeType:     mime,
 		LastModified: entry.modTime,
 	}, nil
-}
-
-// detectImageMimeType sniffs image magic headers first and falls back to extension.
-func detectImageMimeType(head []byte, ext string) string {
-	if len(head) >= 12 && string(head[0:4]) == "RIFF" && string(head[8:12]) == "WEBP" {
-		return "image/webp"
-	}
-	if len(head) >= 4 && ((head[0] == 'I' && head[1] == 'I' && head[2] == 42 && head[3] == 0) ||
-		(head[0] == 'M' && head[1] == 'M' && head[2] == 0 && head[3] == 42)) {
-		return "image/tiff"
-	}
-	if len(head) >= 12 && string(head[4:8]) == "ftyp" {
-		brand := string(head[8:12])
-		switch brand {
-		case "avif", "avis":
-			return "image/avif"
-		case "heic", "heix", "hevc", "mif1":
-			return "image/heic"
-		}
-	}
-	if len(head) > 0 {
-		detected := http.DetectContentType(head)
-		if strings.HasPrefix(detected, "image/") {
-			return detected
-		}
-	}
-	switch strings.ToLower(strings.TrimPrefix(ext, ".")) {
-	case "jpg", "jpeg", "pjpg":
-		return "image/jpeg"
-	case "png":
-		return "image/png"
-	case "gif":
-		return "image/gif"
-	case "webp":
-		return "image/webp"
-	case "tiff", "tif":
-		return "image/tiff"
-	case "avif":
-		return "image/avif"
-	case "heic":
-		return "image/heic"
-	case "jxl":
-		return "image/jxl"
-	default:
-		return "application/octet-stream"
-	}
 }

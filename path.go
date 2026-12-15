@@ -33,6 +33,9 @@ func CleanRelativePath(raw string) (string, error) {
 		if seg == "." || seg == ".." {
 			return "", fmt.Errorf("%w: path traversal segment %q", ErrInvalidPath, seg)
 		}
+		if hasDrivePrefix(seg) {
+			return "", fmt.Errorf("%w: drive-prefixed segment not allowed", ErrInvalidPath)
+		}
 		cleaned = append(cleaned, seg)
 	}
 	if len(cleaned) == 0 {
@@ -41,15 +44,47 @@ func CleanRelativePath(raw string) (string, error) {
 	return strings.Join(cleaned, "/"), nil
 }
 
-// CleanRequestPath validates an untrusted URL image path (after optional baseURL
-// stripping) and performs a single percent-decoding pass (matching PHP rawurldecode)
-// while rejecting path traversal, absolute paths, schemes, backslashes, and
-// control characters both before and after decoding.
+// CleanDecodedRequestPath validates an already percent-decoded HTTP request path
+// (such as Go's r.URL.Path) against baseURL WITHOUT performing a second
+// percent-decoding pass. Literal filenames such as "photo 100%.png" or
+// "photo #1.png" pass through intact while traversal, control characters,
+// backslashes, drive prefixes, and schemes are rejected.
+func CleanDecodedRequestPath(decoded string, baseURL string) (string, error) {
+	if hasForbiddenPathChars(decoded) {
+		return "", fmt.Errorf("%w: forbidden character in request path", ErrInvalidPath)
+	}
+	if strings.Contains(decoded, "://") || strings.HasPrefix(decoded, "//") {
+		return "", fmt.Errorf("%w: scheme or network path not allowed", ErrInvalidPath)
+	}
+
+	trimmed := strings.Trim(decoded, "/")
+	if baseURL != "" {
+		prefix := baseURL + "/"
+		if strings.HasPrefix(trimmed, prefix) {
+			trimmed = strings.Trim(trimmed[len(prefix):], "/")
+		}
+	}
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: image path missing", ErrFileNotFound)
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "://") || hasDrivePrefix(trimmed) {
+		return "", fmt.Errorf("%w: absolute or scheme path not allowed", ErrInvalidPath)
+	}
+	if err := checkSegments(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+// CleanRequestPath validates an untrusted raw URL image path (after optional
+// baseURL stripping) and performs a single percent-decoding pass (matching PHP
+// Server::getSourcePath's rawurldecode) while rejecting path traversal,
+// absolute paths, schemes, backslashes, and control characters both before
+// and after decoding.
 func CleanRequestPath(raw string, baseURL string) (string, error) {
 	if hasForbiddenPathChars(raw) {
 		return "", fmt.Errorf("%w: forbidden character in request path", ErrInvalidPath)
 	}
-	// Reject explicit absolute schemes or protocol-relative paths before trimming.
 	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "//") {
 		return "", fmt.Errorf("%w: scheme or network path not allowed", ErrInvalidPath)
 	}

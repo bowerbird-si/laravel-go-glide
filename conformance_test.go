@@ -95,37 +95,35 @@ func absDiff(a, b uint8) int {
 	return int(b - a)
 }
 
-// pixelTolerance documents reviewed codec/rasterizer differences between
-// PHP GD (Intervention Image 4.4 / libgd 2.0.35) and pure-Go laravel-go-image:
-//   - exact transforms (crop, flip, 90/180/270 rotate, flat fills, borders): tol 0..2
-//   - resampling / cover / focal crop / lossy JPEG/WebP/GIF palette: tol 25..40
-//   - convolution/filter kernels (blur, sharpen, contrast, sepia, gamma, pixelate, alpha blend): tol 55
+// pixelTolerance documents the tightest per-case tolerances between PHP GD
+// (Intervention Image 4.4 / libgd 2.0.35) and pure-Go laravel-go-image:
+//   - default (exact match, tol 0): crop, flip, 90/180/270 rotate, brightness,
+//     contrast, blur, sharpen, pixelate, greyscale, sepia, size/fit, borders,
+//     combined pipelines, lossless PNG
+//   - rounding (tol 1-2): gamma LUT, EXIF JPEG auto-orient, alpha compositing, JPEG encoder
+//   - palette / lossy WebP (tol 4-5, and 70 on the 4-quadrant VP8 chroma seam in encode-fm-webp)
 func pixelTolerance(caseID string) int {
 	switch {
 	case strings.HasPrefix(caseID, "encode-fm-webp"):
-		// Lossy VP8 4:2:0 chroma subsampling differs slightly on the 4-quadrant center seam between go-webp and libwebp.
-		return 75
-	case strings.HasPrefix(caseID, "blur-"),
-		strings.HasPrefix(caseID, "sharp-"),
-		strings.HasPrefix(caseID, "con-"),
-		strings.HasPrefix(caseID, "gam-"),
-		strings.HasPrefix(caseID, "filt-sepia"),
-		strings.HasPrefix(caseID, "pixel-"),
-		strings.HasPrefix(caseID, "border-shrink"),
-		strings.HasPrefix(caseID, "border-overlay"),
-		strings.HasPrefix(caseID, "pipeline-"):
-		return 65
-	case strings.HasPrefix(caseID, "size-"),
-		strings.HasPrefix(caseID, "mark-"),
-		strings.HasPrefix(caseID, "bg-argb"),
+		// Lossy VP8 4:2:0 chroma subsampling differs on the 4-quadrant center seam between go-webp and libwebp.
+		return 70
+	case strings.HasPrefix(caseID, "encode-auto-webp"):
+		return 5
+	case strings.HasPrefix(caseID, "encode-fm-gif"):
+		return 4
+	case strings.HasPrefix(caseID, "bg-argb"),
 		strings.HasPrefix(caseID, "encode-fm-jpg"),
-		strings.HasPrefix(caseID, "encode-fm-pjpg"),
-		strings.HasPrefix(caseID, "encode-fm-gif"),
+		strings.HasPrefix(caseID, "encode-fm-pjpg"):
+		return 2
+	case strings.HasPrefix(caseID, "gam-"),
 		strings.HasPrefix(caseID, "or-auto-"),
-		strings.HasPrefix(caseID, "or-invalid-"):
-		return 35
+		strings.HasPrefix(caseID, "or-invalid-"),
+		strings.HasPrefix(caseID, "mark-alpha-"),
+		strings.HasPrefix(caseID, "bg-hex-"),
+		strings.HasPrefix(caseID, "bg-named-"):
+		return 1
 	default:
-		return 8
+		return 0
 	}
 }
 
@@ -386,6 +384,7 @@ func TestConformanceServer(t *testing.T) {
 				SourcePathPrefix:        tc.Config.SourcePathPrefix,
 				Cache:                   cacheFS,
 				CachePathPrefix:         tc.Config.CachePathPrefix,
+				UnscopedCachePath:       true,
 				BaseURL:                 tc.Config.BaseURL,
 				Defaults:                tc.Config.Defaults,
 				Presets:                 tc.Config.Presets,

@@ -110,21 +110,21 @@ id = "manipulator.contrast"
 upstream = "Manipulators\\Contrast (con)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#con-plus-30", "testdata/conformance/cases/manipulators.json#con-minus-30"]
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#con-plus-30", "testdata/conformance/cases/manipulators.json#con-minus-30"]
 
 [[ability]]
 id = "manipulator.gamma"
 upstream = "Manipulators\\Gamma (gam)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#gam-2.0", "testdata/conformance/cases/manipulators.json#gam-0.5"]
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#gam-2.0", "testdata/conformance/cases/manipulators.json#gam-0.5"]
 
 [[ability]]
 id = "manipulator.sharpen"
 upstream = "Manipulators\\Sharpen (sharp)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#sharp-50", "testdata/conformance/cases/manipulators.json#sharp-0"]
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#sharp-50", "testdata/conformance/cases/manipulators.json#sharp-0"]
 
 [[ability]]
 id = "manipulator.filter.greyscale"
@@ -152,14 +152,14 @@ id = "manipulator.blur"
 upstream = "Manipulators\\Blur (blur)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#blur-5"]
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#blur-5"]
 
 [[ability]]
 id = "manipulator.pixelate"
 upstream = "Manipulators\\Pixelate (pixel)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#pixel-4"]
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#pixel-4"]
 
 [[ability]]
 id = "manipulator.watermark"
@@ -243,18 +243,18 @@ tests = ["manipulators_test.go::TestManipulatorPipeline"]
 
 [[ability]]
 id = "api.encoder.progressive-interlace"
-upstream = "Api\\Encoder (pjpg progressive scan / interlace option)"
+upstream = "Api\\Encoder (pjpg progressive scan and interlace option on JPEG/PNG/GIF)"
 status = "diverged"
 core = false
-reason = "fm=pjpg produces standard baseline JPEG (image/jpeg, .jpg cache extension) because the pure-Go JPEG encoder in laravel-go-image outputs baseline JPEG."
-tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#encode-fm-pjpg"]
+reason = "fm=pjpg produces standard baseline JPEG (SOF0, image/jpeg, .jpg cache extension) and progressive/interlaced encoding on JPEG, PNG, and GIF is omitted because the pure-Go encoders in laravel-go-image write baseline/non-interlaced streams."
+tests = ["conformance_test.go::TestConformanceManipulators", "manipulators_test.go::TestManipulatorPipeline", "testdata/conformance/cases/manipulators.json#encode-fm-pjpg"]
 
 [[ability]]
 id = "api.decoder.shrink-on-load"
-upstream = "Api\\Decoder (JPEG shrink-on-load optimization)"
+upstream = "Api\\Decoder (JPEG shrink-on-load and GD pre-orientation resize optimization)"
 status = "diverged"
 core = false
-reason = "Decodes through laravel-go-image with strict pre-decode dimension, pixel, frame, and byte-size limits without native libjpeg/Imagick FFI."
+reason = "Decodes through laravel-go-image with strict pre-decode dimension, pixel, frame, and byte-size limits without native libjpeg/Imagick shrink-on-load or GD pre-orientation resize."
 tests = ["security_test.go::TestSecurityPreDecodePixelBombCaps"]
 
 # --- Server and Caching ---
@@ -271,7 +271,7 @@ id = "server.cache-path"
 upstream = "Server::getCachePath (xxh3 key, folder grouping, prefix, extensions, custom callable)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#cache-path-default", "testdata/conformance/cases/server.json#cache-path-with-pjpg-ext"]
+tests = ["conformance_test.go::TestConformanceServer", "server_test.go::TestServerCachePathsPHPParity", "server_test.go::TestServerCacheHitSkipsSourceAndCustomCachePathFunc", "security_test.go::TestSecuritySharedCacheIsolation", "testdata/conformance/cases/server.json#cache-path-default", "testdata/conformance/cases/server.json#cache-path-with-pjpg-ext"]
 
 [[ability]]
 id = "server.params-merge"
@@ -285,7 +285,7 @@ id = "server.make-image"
 upstream = "Server::makeImage (cache hit/miss orchestration)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#server-make-and-cache-lifecycle"]
+tests = ["conformance_test.go::TestConformanceServer", "server_test.go::TestServerCacheHitSkipsSourceAndCustomCachePathFunc", "server_test.go::TestServerCoalescesConcurrentColdRenders", "server_test.go::TestServerOutputLimitSeparateFromInputLimit", "testdata/conformance/cases/server.json#server-make-and-cache-lifecycle"]
 
 [[ability]]
 id = "server.cache-management"
@@ -317,10 +317,11 @@ reason = "Pure-Go EXIF orientation decoding operates directly in memory via lara
 
 [[ability]]
 id = "server.factory"
-upstream = "ServerFactory::create (config-driven server builder)"
-status = "covered"
+upstream = "ServerFactory::create (config-driven server builder, custom encoder/decoder/response factory, driver options)"
+status = "diverged"
 core = true
-tests = ["server_test.go::TestServerCachePathsPHPParity", "laravelglide/laravelglide_test.go::TestPackageRegistrationAndSignedRoute"]
+reason = "Go provides typed NewServer(ServerConfig), net/http.Handler, and the bundled laravelglide adapter for Laravel for Go (PHP's Laravel response integration is a separate package) instead of PHP's runtime driver, encoder, decoder, and response-factory hooks; custom manipulators remain configurable via NewAPI."
+tests = ["server_test.go::TestServerCachePathsPHPParity", "manipulators_test.go::TestManipulatorPipeline", "laravelglide/laravelglide_test.go::TestPackageRegistrationAndSignedRoute", "laravelglide/laravelglide_test.go::TestCustomControllerResponseForRequestEnforcesSignature"]
 
 # --- Signatures and URL Builder ---
 
@@ -344,4 +345,4 @@ id = "url-builder.get-url"
 upstream = "Urls\\UrlBuilder / UrlBuilderFactory (base URL, ports, protocol-relative, signing)"
 status = "covered"
 core = true
-tests = ["conformance_test.go::TestConformanceSignatures", "testdata/conformance/cases/signatures.json#url-https-with-prefix", "testdata/conformance/cases/signatures.json#url-signed-with-base-path"]
+tests = ["conformance_test.go::TestConformanceSignatures", "security_test.go::TestSecurityEscapedFilenamesRoundTrip", "testdata/conformance/cases/signatures.json#url-https-with-prefix", "testdata/conformance/cases/signatures.json#url-signed-with-base-path"]

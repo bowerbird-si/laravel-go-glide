@@ -30,6 +30,7 @@ When `cfg.RegisterRoute` is `true` (the default), `Package.Register` mounts `GET
 | `GLIDE_SOURCE_PATH_PREFIX` | `SourcePathPrefix` | `""` |
 | `GLIDE_CACHE_DISK` | `CacheDisk` | `""` (app default disk) |
 | `GLIDE_CACHE_PATH_PREFIX` | `CachePathPrefix` | `"glide-cache"` |
+| `GLIDE_CACHE_NAMESPACE` | `CacheNamespace` | `""` |
 | `GLIDE_WATERMARKS_DISK` | `WatermarksDisk` | `""` (disabled) |
 | `GLIDE_WATERMARKS_PATH_PREFIX` | `WatermarksPathPrefix` | `""` |
 | `GLIDE_BASE_URL` | `BaseURL` | `"/img"` |
@@ -45,15 +46,22 @@ When `cfg.RegisterRoute` is `true` (the default), `Package.Register` mounts `GET
 | `GLIDE_MAX_DIMENSION` | `Limits.MaxDimension` | `8192` |
 | `GLIDE_MAX_PIXELS` | `Limits.MaxPixels` | `24000000` |
 | `GLIDE_MAX_INPUT_BYTES` | `Limits.MaxInputBytes` | `33554432` (32 MiB) |
+| `GLIDE_MAX_OUTPUT_BYTES` | `Limits.MaxOutputBytes` | `67108864` (64 MiB) |
 | `GLIDE_MAX_BLUR` | `Limits.MaxBlur` | `32` |
 | `GLIDE_MAX_DPR` | `Limits.MaxDPR` | `8` |
+| `GLIDE_MAX_CONCURRENT_RENDERS` | `Limits.MaxConcurrentRenders` | `max(4, runtime.NumCPU())` |
 
 ## Signed URLs and responses
 
 - `laravelglide.URL(ctx, "avatars/1.png", glide.Params{"p": "avatar"})` returns a signed URL using `cfg.BaseURL` and the configured signer.
-- `laravelglide.ServerFrom(ctx)` returns a `*glide.Server` backed by the configured `storage.Disk` instances so you can call `MakeImage`, `DeleteCache` or `ImageAsBase64` from jobs and commands.
-- `laravelglide.Response(ctx, "/img/avatars/1.png", params)` builds a `*web.Response` directly inside custom controllers.
-- `laravelglide.Serve` is the `web.Handler` mounted on the image route; you can also mount it manually on a custom `routing.Router` group with `cfg.RegisterRoute = false`.
+- `laravelglide.ResponseForRequest(r)` is the request-aware controller helper for custom Laravel routes: it parses the query string strictly, rejects duplicate keys, verifies the URL signature in constant time before touching storage, and handles `304 Not Modified`.
+- `laravelglide.Serve` is the `web.Handler` mounted on the image route (delegating to `ResponseForRequest`).
+- `laravelglide.ServerFrom(ctx)` returns a `*glide.Server` backed by the configured `storage.Disk` instances and shared `RenderCoordinator` so you can call `MakeImage`, `DeleteCache` or `ImageAsBase64` from jobs and commands.
+- `laravelglide.DirectResponse(ctx, "/img/avatars/1.png", params)` builds a `*web.Response` for **trusted, server-generated inputs only** without checking an HTTP signature. Never pass untrusted request paths or query parameters to `DirectResponse`.
+
+## Storage disk validation
+
+`Package.Register` validates that `SourceDisk`, `CacheDisk` and `WatermarksDisk` (when set) exist in `config.Filesystems.Disks`, and rejects `config.ReadThroughDisk` configurations with promotion enabled (`Promotion != config.PromoteNever`) so fallback objects cannot be spooled before `MaxInputBytes` is enforced. Use `Promotion: config.PromoteNever` if pointing Glide at a read-through disk.
 
 ## Clearing cached variants on upload update
 

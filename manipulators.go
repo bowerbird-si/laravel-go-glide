@@ -70,11 +70,12 @@ func (m OrientationManipulator) Run(_ context.Context, img *image.Image, params 
 	case "0":
 		return img, nil
 	case "90":
-		return img, img.Rotate(90, image.ColorTransparent)
+		// Intervention Image v4 (used by Glide 4.2.1) rotates clockwise; laravel-go-image rotates counterclockwise.
+		return img, img.Rotate(270, image.ColorTransparent)
 	case "180":
 		return img, img.Rotate(180, image.ColorTransparent)
 	case "270":
-		return img, img.Rotate(270, image.ColorTransparent)
+		return img, img.Rotate(90, image.ColorTransparent)
 	default:
 		return img, nil
 	}
@@ -249,11 +250,11 @@ func (m SizeManipulator) Run(_ context.Context, img *image.Image, params Params)
 			return nil, err
 		}
 	case "fill":
-		if err := img.Pad(w, h, image.ColorTransparent, image.AlignCenter); err != nil {
+		if err := img.Pad(w, h, image.ColorRGBA(255, 255, 255, 0), image.AlignCenter); err != nil {
 			return nil, err
 		}
 	case "fill-max":
-		if err := img.Contain(w, h, image.ColorTransparent, image.AlignCenter); err != nil {
+		if err := img.Contain(w, h, image.ColorRGBA(255, 255, 255, 0), image.AlignCenter); err != nil {
 			return nil, err
 		}
 	case "stretch":
@@ -309,7 +310,7 @@ func (m SizeManipulator) Run(_ context.Context, img *image.Image, params Params)
 		} else if offsetY > maxOffsetY {
 			offsetY = maxOffsetY
 		}
-		if err := img.Crop(w, h, offsetX, offsetY, image.ColorTransparent, image.AlignTopLeft); err != nil {
+		if err := img.Crop(w, h, offsetX, offsetY, image.ColorRGBA(255, 255, 255, 0), image.AlignTopLeft); err != nil {
 			return nil, err
 		}
 	}

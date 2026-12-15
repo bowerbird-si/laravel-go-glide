@@ -5,37 +5,343 @@ schema = 1
 [upstream]
 package = "league/glide"
 version = "4.2.1"
-commit = "1a30fd6d47e9987474d6f928102142c30737eb07"     # the full commit SHA of that release
+commit = "1a30fd6d47e9987474d6f928102142c30737eb07"
 license = "MIT"
 url = "https://github.com/thephpleague/glide"
 
-[environment]
-# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
-
-[environment.packages]
-"league/glide" = "4.2.1"
-
-[regenerate]
-setup = "install-php-extensions @composer >/dev/null"
-command = "conformance/generate.sh"
-outputs = ["conformance/fixtures"]
-
 [fixtures]
-count = 0
-source = "self"
+# Synced from the Rust twin (fixture owner) via `scripts/kit parity sync`.
+count = 153
+source = "github.com/bowerbird-si/laravel-rust-glide@9f80b413ee2803f31499c9134a8a2e3d520adc94:conformance"
+path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# --- Manipulators ---
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of league/glide"
-status = "planned"
+id = "manipulator.orientation"
+upstream = "Manipulators\\Orientation (or: auto, 0, 90, 180, 270)"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#or-auto-exif6", "testdata/conformance/cases/manipulators.json#or-90"]
+
+[[ability]]
+id = "manipulator.crop"
+upstream = "Manipulators\\Crop (crop=w,h,x,y with boundary clamping)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#crop-top-left", "testdata/conformance/cases/manipulators.json#crop-clamped"]
+
+[[ability]]
+id = "manipulator.size.contain"
+upstream = "Manipulators\\Size (w, h, fit=contain)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-contain-default", "testdata/conformance/cases/manipulators.json#size-contain-upscale"]
+
+[[ability]]
+id = "manipulator.size.max"
+upstream = "Manipulators\\Size (fit=max)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-max-downscale", "testdata/conformance/cases/manipulators.json#size-max-no-upscale"]
+
+[[ability]]
+id = "manipulator.size.fill"
+upstream = "Manipulators\\Size (fit=fill)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-fill-no-upscale", "testdata/conformance/cases/manipulators.json#size-fill-downscale"]
+
+[[ability]]
+id = "manipulator.size.fill-max"
+upstream = "Manipulators\\Size (fit=fill-max)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-fill-max-upscale"]
+
+[[ability]]
+id = "manipulator.size.stretch"
+upstream = "Manipulators\\Size (fit=stretch)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-stretch"]
+
+[[ability]]
+id = "manipulator.size.cover"
+upstream = "Manipulators\\Size (fit=cover|crop and 9 anchor positions)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-cover-center", "testdata/conformance/cases/manipulators.json#size-crop-top-left", "testdata/conformance/cases/manipulators.json#size-cover-top-right"]
+
+[[ability]]
+id = "manipulator.size.crop-focal"
+upstream = "Manipulators\\Size (fit=crop-x-y[-zoom] focal point crop)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-crop-focal-25-25", "testdata/conformance/cases/manipulators.json#size-crop-focal-75-75-2"]
+
+[[ability]]
+id = "manipulator.size.dpr"
+upstream = "Manipulators\\Size (dpr device pixel ratio scaling)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-dpr-2", "testdata/conformance/cases/manipulators.json#size-dpr-1.5"]
+
+[[ability]]
+id = "manipulator.size.max-image-size"
+upstream = "Manipulators\\Size (max_image_size area cap)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#size-max-image-size"]
+
+[[ability]]
+id = "manipulator.brightness"
+upstream = "Manipulators\\Brightness (bri)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#bri-plus-30", "testdata/conformance/cases/manipulators.json#bri-minus-30"]
+
+[[ability]]
+id = "manipulator.contrast"
+upstream = "Manipulators\\Contrast (con)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#con-plus-30", "testdata/conformance/cases/manipulators.json#con-minus-30"]
+
+[[ability]]
+id = "manipulator.gamma"
+upstream = "Manipulators\\Gamma (gam)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#gam-2.0", "testdata/conformance/cases/manipulators.json#gam-0.5"]
+
+[[ability]]
+id = "manipulator.sharpen"
+upstream = "Manipulators\\Sharpen (sharp)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#sharp-50", "testdata/conformance/cases/manipulators.json#sharp-0"]
+
+[[ability]]
+id = "manipulator.filter.greyscale"
+upstream = "Manipulators\\Filter (filt=greyscale)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#filt-greyscale"]
+
+[[ability]]
+id = "manipulator.filter.sepia"
+upstream = "Manipulators\\Filter (filt=sepia)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#filt-sepia"]
+
+[[ability]]
+id = "manipulator.flip"
+upstream = "Manipulators\\Flip (flip=h|v|both)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#flip-h", "testdata/conformance/cases/manipulators.json#flip-v", "testdata/conformance/cases/manipulators.json#flip-both"]
+
+[[ability]]
+id = "manipulator.blur"
+upstream = "Manipulators\\Blur (blur)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#blur-5"]
+
+[[ability]]
+id = "manipulator.pixelate"
+upstream = "Manipulators\\Pixelate (pixel)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#pixel-4"]
+
+[[ability]]
+id = "manipulator.watermark"
+upstream = "Manipulators\\Watermark (mark, markw, markh, markx, marky, markpad, markfit, markpos, markalpha)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#mark-default", "testdata/conformance/cases/manipulators.json#mark-top-left-offset", "testdata/conformance/cases/manipulators.json#mark-alpha-50"]
+
+[[ability]]
+id = "manipulator.background"
+upstream = "Manipulators\\Background (bg)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#bg-hex-red", "testdata/conformance/cases/manipulators.json#bg-argb-blue", "testdata/conformance/cases/manipulators.json#bg-named-navy"]
+
+[[ability]]
+id = "manipulator.border.overlay"
+upstream = "Manipulators\\Border (border=<w>,<color>,overlay)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#border-overlay"]
+
+[[ability]]
+id = "manipulator.border.shrink"
+upstream = "Manipulators\\Border (border=<w>,<color>,shrink)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#border-shrink"]
+
+[[ability]]
+id = "manipulator.border.expand"
+upstream = "Manipulators\\Border (border=<w>,<color>,expand)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#border-expand", "testdata/conformance/cases/manipulators.json#border-relative-expand"]
+
+[[ability]]
+id = "helper.color"
+upstream = "Manipulators\\Helpers\\Color (named, 3/4/6/8-digit hex/ARGB)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceHelpers", "testdata/conformance/cases/helpers.json#color-short-rgb-f00", "testdata/conformance/cases/helpers.json#color-long-argb-25ff8040"]
+
+[[ability]]
+id = "helper.dimension"
+upstream = "Manipulators\\Helpers\\Dimension (pixels with dpr, relative w/h)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceHelpers", "testdata/conformance/cases/helpers.json#dim-px-10.5-dpr2", "testdata/conformance/cases/helpers.json#dim-rel-25w"]
+
+# --- API, Decoder and Encoder ---
+
+[[ability]]
+id = "api.pipeline"
+upstream = "Api\\Api (run pipeline ordering and getApiParams)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#pipeline-combined"]
+
+[[ability]]
+id = "api.encoder.format"
+upstream = "Api\\Encoder (fm format selection, source fallback, validation)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#encode-fm-jpg", "testdata/conformance/cases/manipulators.json#encode-fm-webp", "testdata/conformance/cases/manipulators.json#encode-fm-invalid-error"]
+
+[[ability]]
+id = "api.encoder.quality"
+upstream = "Api\\Encoder (q quality 0..100, default 85)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#encode-quality-compare"]
+
+[[ability]]
+id = "api.encoder.unsupported-formats"
+upstream = "Api\\Encoder (avif, heic, jxl formats)"
+status = "diverged"
+core = false
+reason = "Built on laravel-go-image, which encodes JPEG, PNG, GIF, WebP, and TIFF in pure Go; AVIF, HEIC, and JXL are rejected with ErrUnsupportedFormat."
+tests = ["manipulators_test.go::TestManipulatorPipeline"]
+
+[[ability]]
+id = "api.encoder.progressive-interlace"
+upstream = "Api\\Encoder (pjpg progressive scan / interlace option)"
+status = "diverged"
+core = false
+reason = "fm=pjpg produces standard baseline JPEG (image/jpeg, .jpg cache extension) because the pure-Go JPEG encoder in laravel-go-image outputs baseline JPEG."
+tests = ["conformance_test.go::TestConformanceManipulators", "testdata/conformance/cases/manipulators.json#encode-fm-pjpg"]
+
+[[ability]]
+id = "api.decoder.shrink-on-load"
+upstream = "Api\\Decoder (JPEG shrink-on-load optimization)"
+status = "diverged"
+core = false
+reason = "Decodes through laravel-go-image with strict pre-decode dimension, pixel, frame, and byte-size limits without native libjpeg/Imagick FFI."
+tests = ["security_test.go::TestSecurityPreDecodePixelBombCaps"]
+
+# --- Server and Caching ---
+
+[[ability]]
+id = "server.source-path"
+upstream = "Server::getSourcePath (base_url, source_path_prefix, percent-decoding)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#source-path-base-and-prefix", "testdata/conformance/cases/server.json#source-path-percent-decoded"]
+
+[[ability]]
+id = "server.cache-path"
+upstream = "Server::getCachePath (xxh3 key, folder grouping, prefix, extensions, custom callable)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#cache-path-default", "testdata/conformance/cases/server.json#cache-path-with-pjpg-ext"]
+
+[[ability]]
+id = "server.params-merge"
+upstream = "Server::getAllParams (defaults, comma-separated presets, param filtering)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#params-preset-override", "testdata/conformance/cases/server.json#params-filters-unknown"]
+
+[[ability]]
+id = "server.make-image"
+upstream = "Server::makeImage (cache hit/miss orchestration)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#server-make-and-cache-lifecycle"]
+
+[[ability]]
+id = "server.cache-management"
+upstream = "Server::sourceFileExists, cacheFileExists, deleteCache"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#server-make-and-cache-lifecycle", "testdata/conformance/cases/server.json#server-delete-cache-flat-error"]
+
+[[ability]]
+id = "server.response"
+upstream = "Server::getImageResponse / PsrResponseFactory / outputImage (HTTP headers)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#server-psr-response", "server_test.go::TestServerHTTPHeadersAndCaching"]
+
+[[ability]]
+id = "server.base64"
+upstream = "Server::getImageAsBase64 (data URI encoding)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceServer", "testdata/conformance/cases/server.json#server-base64"]
+
+[[ability]]
+id = "server.temp-dir"
+upstream = "Server::setTempDir / getTempDir (EXIF temp directory)"
+status = "diverged"
+core = false
+reason = "Pure-Go EXIF orientation decoding operates directly in memory via laravel-go-image and needs no temporary directory on disk."
+
+[[ability]]
+id = "server.factory"
+upstream = "ServerFactory::create (config-driven server builder)"
+status = "covered"
+core = true
+tests = ["server_test.go::TestServerCachePathsPHPParity", "laravelglide/laravelglide_test.go::TestPackageRegistrationAndSignedRoute"]
+
+# --- Signatures and URL Builder ---
+
+[[ability]]
+id = "signature.hmac"
+upstream = "Signatures\\Signature / SignatureFactory (URL signing and verification)"
+status = "diverged"
+core = true
+reason = "Signs URLs with HMAC-SHA256 and verifies every signature in constant time by default; opt-in NewLegacyMD5Signature provides constant-time verification for existing Glide 4.x URLs."
+tests = ["glide_test.go::TestHMACSignature", "security_test.go::TestSecuritySignatureVerifiedBeforeWork"]
+
+[[ability]]
+id = "signature.legacy-md5"
+upstream = "Signatures\\Signature (Glide 4.x MD5 URL signature format)"
+status = "covered"
+core = false
+tests = ["conformance_test.go::TestConformanceSignatures", "testdata/conformance/cases/signatures.json#sig-generate-basic", "testdata/conformance/cases/signatures.json#sig-validate-valid"]
+
+[[ability]]
+id = "url-builder.get-url"
+upstream = "Urls\\UrlBuilder / UrlBuilderFactory (base URL, ports, protocol-relative, signing)"
+status = "covered"
+core = true
+tests = ["conformance_test.go::TestConformanceSignatures", "testdata/conformance/cases/signatures.json#url-https-with-prefix", "testdata/conformance/cases/signatures.json#url-signed-with-base-path"]

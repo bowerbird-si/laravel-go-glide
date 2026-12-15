@@ -6,8 +6,7 @@
 
 Go port of [`league/glide`](https://github.com/thephpleague/glide): on-the-fly HTTP image manipulation server with signed URLs, caching and Laravel integration.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
+It implements Glide 4.2.1's 14-manipulator pipeline, xxh3 disk cache, presets, defaults, URL builder and constant-time URL signatures on pure-Go [`laravel-go-image`](https://github.com/bowerbird-si/laravel-go-image) codecs, verified against 153 shared PHP-generated fixtures.
 
 **Status:** in development, not released yet.
 
@@ -21,19 +20,66 @@ go get github.com/bowerbird-si/laravel-go-glide
 package glide_test
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bowerbird-si/laravel-go-glide"
+	"github.com/bowerbird-si/laravel-go-image"
 )
 
-// The quick start: the README shows this example, and CI runs it.
+// The quick start: the README shows this example, and CI compiles and runs it.
 func Example() {
-	fmt.Println(glide.Version != "")
-	// Output: true
+	src := glide.NewMemoryFilesystem()
+	cache := glide.NewMemoryFilesystem()
+
+	// Create a synthetic 80x40 PNG in memory.
+	canvas, err := image.Create(80, 40)
+	if err != nil {
+		panic(err)
+	}
+	canvas.Fill(image.ColorRGB(40, 120, 200))
+	encoded, err := canvas.ToPNG()
+	if err != nil {
+		panic(err)
+	}
+	if err := src.Write(context.Background(), "photos/sample.png", encoded.Bytes()); err != nil {
+		panic(err)
+	}
+
+	signer, err := glide.NewHMACSignature("replace-with-a-32-byte-secret-key")
+	if err != nil {
+		panic(err)
+	}
+	urls := glide.NewURLBuilder("https://cdn.example.test/img", signer)
+	signedURL, err := urls.GetURL("photos/sample.png", glide.Params{"w": "40", "fm": "png"})
+	if err != nil {
+		panic(err)
+	}
+
+	server, err := glide.NewServer(glide.ServerConfig{
+		Source:  src,
+		Cache:   cache,
+		BaseURL: "img",
+		Signer:  signer,
+	})
+	if err != nil {
+		panic(err)
+	}
+	resp, err := server.ImageResponse(context.Background(), "img/photos/sample.png", glide.Params{"w": "40", "fm": "png"})
+	if err != nil {
+		panic(err)
+	}
+
+	out, err := image.Read(resp.Body)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(signedURL[:35], resp.ContentType, out.Width(), out.Height())
+	// Output: https://cdn.example.test/img/photos image/png 40 20
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same code is in [`example_test.go`](example_test.go); CI compiles and runs it.
 
 ## PHP parity
 
@@ -49,11 +95,24 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- **Default URL signatures (`signature.hmac`):** `NewSignature`, `SignatureFactoryCreate` and `URLBuilderFactoryCreate` sign URLs with HMAC-SHA256 and verify signatures in constant time. Use `NewLegacyMD5Signature` or `GLIDE_SIGNATURE_ALGORITHM=md5-compat` when interoperability with existing PHP Glide 4.x MD5 signatures is required (also verified in constant time).
+- **Unsupported output formats (`api.encoder.unsupported-formats`):** Built on pure-Go `laravel-go-image`, which encodes JPEG, PNG, GIF, WebP and TIFF; `fm=avif`, `fm=heic` and `fm=jxl` return `ErrUnsupportedFormat`.
+- **Progressive JPEG and interlacing (`api.encoder.progressive-interlace`):** `fm=pjpg` produces baseline `image/jpeg` (with `.jpg` cache extension when `CacheWithFileExtensions` is enabled) and `interlace` does not switch encoders to progressive/interlaced output.
+- **JPEG shrink-on-load (`api.decoder.shrink-on-load`):** Decoding runs in pure Go through `laravel-go-image` with pre-decode dimension, pixel, frame and byte-size limits rather than native `libjpeg`/`Imagick` FFI.
+- **EXIF temp directory (`server.temp-dir`):** EXIF orientation decoding runs in memory via `laravel-go-image` and needs no temporary directory on disk.
+- **Pixel tolerances:** Resampling, blur, sharpen, contrast, gamma, sepia and lossy JPEG/WebP encoders differ slightly at the pixel level from PHP GD (`libgd`); conformance tests assert exact dimensions, MIME types and reviewed channel tolerances in [`conformance_test.go`](conformance_test.go).
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-glide/blob/main/docs/index.md).
+Install the module:
+
+```sh
+go get github.com/bowerbird-si/laravel-go-glide
+```
+
+Use the root `glide` package directly with `net/http`, or register `laravelglide.New` in `laravel.Options.Packages` to connect `go.laravel.com/storage` disks, `GLIDE_*` environment variables, presets and the signed `GET /img/{path...}` route.
+
+See the [guide](docs/index.md) for all manipulators, Laravel configuration, cookbook recipes and security limits.
 
 ## Compatibility
 
@@ -64,7 +123,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-glide/blob/main/docs/
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-21 tests · 153 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
+24 tests · 153 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

@@ -1,0 +1,71 @@
+# The package's home page on oss.bowerbird.si (the docs site reads it at a pinned commit).
+
+tagline = "On-the-fly HTTP image manipulation server with signed URLs, caching, presets and Laravel for Go integration."
+lead = "Go port of league/glide 4.2.1 built on pure-Go laravel-go-image codecs and tested against 153 shared PHP-generated fixtures. Serve resized, cropped, filtered, watermarked and cached images over HTTP with constant-time HMAC-SHA256 signatures, os.Root path confinement and pre-decode resource caps."
+install = "go get github.com/bowerbird-si/laravel-go-glide"
+
+[[feature]]
+title = "14 Glide manipulators and presets"
+text = "Supports orientation, crop, size/fit modes, DPR, brightness, contrast, gamma, sharpen, blur, pixelate, greyscale, sepia, flip, watermarks, background, borders, presets and defaults."
+
+[[feature]]
+title = "Constant-time URL signatures"
+text = "Signs URLs with HMAC-SHA256 by default and verifies signatures in constant time before any storage read or image decode, with opt-in legacy MD5 compatibility."
+
+[[feature]]
+title = "Deterministic xxh3 disk caching"
+text = "Caches manipulated variants with Glide 4.x xxh3 keys, folder grouping, optional file extensions, ETag and Last-Modified headers, and 304 Not Modified responses."
+
+[[feature]]
+title = "Pre-decode pixel-bomb caps"
+text = "Caps input bytes, output width, height, total pixels, DPR, blur passes, crop zoom and watermark dimensions before reading or decoding untrusted images."
+
+[[feature]]
+title = "Strict path and watermark confinement"
+text = "Rejects traversal, absolute paths, schemes and encoded separators, confines local storage with os.Root, and isolates watermarks on a dedicated disk."
+
+[[feature]]
+title = "Framework-free core plus Laravel adapter"
+text = "Use the root glide package with any net/http server or import laravelglide to wire go.laravel.com storage disks, GLIDE_* env config, presets and signed URL helpers."
+
+[[example]]
+title = "Sign and serve a resized image"
+text = "Build a signed URL with HMAC-SHA256 and serve the cached PNG over HTTP."
+lang = "go"
+code = """
+signer, err := glide.NewSignature("replace-with-a-32-byte-secret-key")
+if err != nil {
+	return err
+}
+urls := glide.NewURLBuilder("https://cdn.example.test/img", signer)
+signedURL, err := urls.GetURL("photos/sample.png", glide.Params{"w": "400", "fm": "webp"})
+if err != nil {
+	return err
+}
+_ = signedURL
+"""
+
+[[example]]
+title = "Register the Laravel for Go package"
+text = "Install laravelglide.New in laravel.Options.Packages with presets and signing."
+lang = "go"
+code = """
+pkg := laravelglide.New(func(cfg *laravelglide.Config) {
+	cfg.SignKey = "replace-with-a-32-byte-secret-key"
+	cfg.Presets = map[string]glide.Params{
+		"thumb": {"w": "200", "h": "200", "fit": "cover", "fm": "webp"},
+	}
+})
+"""
+
+[[example]]
+title = "Generate a signed URL in a handler"
+text = "Build a signed preset URL for a stored upload using laravelglide.URL."
+lang = "go"
+code = """
+thumbURL, err := laravelglide.URL(r, "avatars/user.png", glide.Params{"p": "thumb"})
+if err != nil {
+	return web.Fail(err)
+}
+_ = thumbURL
+"""

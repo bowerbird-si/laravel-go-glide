@@ -66,10 +66,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-glide/blob/main/docs/
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 0 PHP fixtures (counted by `kit readme`)
+13 tests · 0 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-glide`](https://github.com/bowerbird-si/laravel-rust-glide): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing

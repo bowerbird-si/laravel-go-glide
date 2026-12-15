@@ -1,0 +1,5 @@
+go test fuzz v1
+string("AA\xc10A\xfa\xdaA")
+int(200)
+int(130)
+float64(2)

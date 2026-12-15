@@ -1,0 +1,10 @@
+github.com/bowerbird-si/laravel-go-image v0.1.0 h1:vniq7NVpTzloTcw8bhiCOSSarfYDpFpOVSWF4AnT+fs=
+github.com/bowerbird-si/laravel-go-image v0.1.0/go.mod h1:Ckm6icRbCjD/TiOo4JhYj6bQASKG01G1ppayZyIiBwU=
+github.com/kolesa-team/go-webp/v2 v2.1.0 h1:M71KVXJdXwdqOTKftZCrHaoRkolsmF7a4xiizKSgZVI=
+github.com/kolesa-team/go-webp/v2 v2.1.0/go.mod h1:ic//QYX5sxANN3UNVuAZ/Ki/lws9rExCxpvQxTXBRcA=
+github.com/zeebo/xxh3 v1.2.1 h1:67W18w/+gLuaatnXntsbCnNXSPlVvsZ3IA1psG2Yea8=
+github.com/zeebo/xxh3 v1.2.1/go.mod h1:Ixz7D6573Znr/qeF4abgw0rLO/D2WsgAjKl9Z1IwJak=
+golang.org/x/image v0.49.0 h1:Qtqdy1fMtVp/Lg1555q6Xv/m6KmImY62ehi5b+qsbxI=
+golang.org/x/image v0.49.0/go.mod h1:Z/n6QWDp5NMaE+pq/cGnoSYXTDNMrrvXbw32qa2azgM=
+golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

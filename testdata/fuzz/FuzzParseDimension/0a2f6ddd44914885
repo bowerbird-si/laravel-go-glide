@@ -1,0 +1,5 @@
+go test fuzz v1
+string("AAAA")
+int(200)
+int(100)
+float64(0.25)

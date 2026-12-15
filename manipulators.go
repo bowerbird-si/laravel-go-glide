@@ -330,13 +330,14 @@ func limitDimensions(w, h, maxImageSize int) (int, int) {
 		return w, h
 	}
 	limit := int64(maxImageSize)
-	area := int64(w) * int64(h)
-	if area > limit {
-		factor := math.Sqrt(float64(area) / float64(limit))
+	// Overflow-safe check before multiplying: w*h > limit iff h > limit/w.
+	if int64(h) > limit/int64(w) {
+		ratio := (float64(w) / float64(limit)) * float64(h)
+		factor := math.Sqrt(ratio)
 		w = max(1, int(float64(w)/factor))
 		h = max(1, int(float64(h)/factor))
 		// Guard against rounding or clamping one axis to 1 leaving w*h > maxImageSize.
-		if int64(w)*int64(h) > limit {
+		if int64(h) > limit/int64(w) {
 			if w >= h {
 				w = max(1, int(limit/int64(h)))
 			} else {

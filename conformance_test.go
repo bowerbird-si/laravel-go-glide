@@ -102,11 +102,15 @@ func absDiff(a, b uint8) int {
 //     combined pipelines, lossless PNG
 //   - rounding (tol 1-2): gamma LUT, EXIF JPEG auto-orient, alpha compositing, JPEG encoder
 //   - palette / lossy WebP (tol 4-5, and 70 on the 4-quadrant VP8 chroma seam in encode-fm-webp)
-func pixelTolerance(caseID string) int {
+func pixelTolerance(caseID string, sampleIdx int) int {
 	switch {
 	case strings.HasPrefix(caseID, "encode-fm-webp"):
-		// Lossy VP8 4:2:0 chroma subsampling differs on the 4-quadrant center seam between go-webp and libwebp.
-		return 70
+		// Lossy VP8 4:2:0 chroma subsampling differs on sample[4] = (w/2, h/2),
+		// the 4-quadrant center seam, between go-webp and libwebp; non-seam samples stay within 15.
+		if sampleIdx == 4 {
+			return 70
+		}
+		return 15
 	case strings.HasPrefix(caseID, "encode-auto-webp"):
 		return 5
 	case strings.HasPrefix(caseID, "encode-fm-gif"):
@@ -138,12 +142,12 @@ func assertFactsMatch(t *testing.T, caseID string, got, want rasterFacts) {
 	if len(got.Samples) != len(want.Samples) {
 		t.Fatalf("%s: samples len = %d, want %d", caseID, len(got.Samples), len(want.Samples))
 	}
-	tol := pixelTolerance(caseID)
 	for i := range want.Samples {
 		// Fully transparent pixels (alpha == 0) have equivalent visual meaning regardless of RGB channels.
 		if got.Samples[i][3] == 0 && want.Samples[i][3] == 0 {
 			continue
 		}
+		tol := pixelTolerance(caseID, i)
 		for ch := range 4 {
 			if d := absDiff(got.Samples[i][ch], want.Samples[i][ch]); d > tol {
 				t.Errorf("%s: sample[%d] ch[%d] got=%v want=%v (diff=%d > tol=%d)",

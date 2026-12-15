@@ -2,6 +2,8 @@ package glide
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -9,17 +11,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var (
-	tempFileSeq atomic.Uint64
-	memFSSeq    atomic.Uint64
-)
+var tempFileSeq atomic.Uint64
 
 // FileMeta describes a stored file's size, MIME type, and last modification time.
 type FileMeta struct {
@@ -295,7 +293,7 @@ func (l *LocalFilesystem) Stat(_ context.Context, p string) (FileMeta, error) {
 // MemoryFilesystem is a concurrency-safe in-memory Filesystem implementation
 // useful for tests, examples, and ephemeral caches.
 type MemoryFilesystem struct {
-	id    uint64
+	id    string
 	mu    sync.RWMutex
 	files map[string]memEntry
 }
@@ -305,17 +303,22 @@ type memEntry struct {
 	modTime time.Time
 }
 
-// NewMemoryFilesystem creates an empty in-memory Filesystem with a unique scope ID.
+// NewMemoryFilesystem creates an empty in-memory Filesystem with a
+// collision-resistant random per-instance scope ID.
 func NewMemoryFilesystem() *MemoryFilesystem {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic("glide: crypto/rand unavailable: " + err.Error())
+	}
 	return &MemoryFilesystem{
-		id:    memFSSeq.Add(1),
+		id:    hex.EncodeToString(raw[:]),
 		files: make(map[string]memEntry),
 	}
 }
 
 // ScopeID identifies this in-memory store instance for cache isolation.
 func (m *MemoryFilesystem) ScopeID() string {
-	return "mem:" + strconv.FormatUint(m.id, 10)
+	return "mem:" + m.id
 }
 
 // FileExists reports whether p exists in the memory store.

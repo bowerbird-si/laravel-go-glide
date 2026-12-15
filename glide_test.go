@@ -71,7 +71,11 @@ func TestHMACSignature(t *testing.T) {
 
 	signed := sig.AddSignature("/photos/cat.jpg", glide.Params{"w": "200", "h": "100"})
 	if signed["s"] != wantHex {
-		t.Fatalf("HMAC-SHA256 signature = %q, want %q", signed["s"], wantHex)
+		t.Fatalf("NewSignature HMAC-SHA256 signature = %q, want %q", signed["s"], wantHex)
+	}
+	factorySigned := factorySig.AddSignature("/photos/cat.jpg", glide.Params{"w": "200", "h": "100"})
+	if factorySigned["s"] != wantHex {
+		t.Fatalf("SignatureFactoryCreate HMAC-SHA256 signature = %q, want %q", factorySigned["s"], wantHex)
 	}
 	if err := sig.ValidateRequest("photos/cat.jpg", signed); err != nil {
 		t.Fatalf("ValidateRequest: %v", err)

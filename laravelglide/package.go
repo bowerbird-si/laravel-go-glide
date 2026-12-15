@@ -2,10 +2,13 @@ package laravelglide
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,18 +56,21 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return fmt.Errorf("laravelglide: %w", err)
 	}
 
-	fsCfg := app.Config().Filesystems
-	srcDiskName, srcScope, err := validateDiskConfig("source", cfg.SourceDisk, fsCfg)
+	appCfg := app.Config()
+	fsCfg := appCfg.Filesystems
+	basePath := appCfg.App.BasePath
+	memo := make(map[string]string, len(fsCfg.Disks))
+	srcDiskName, srcScope, err := validateDiskConfig("source", cfg.SourceDisk, fsCfg, basePath, memo)
 	if err != nil {
 		return fmt.Errorf("laravelglide: %w", err)
 	}
-	cacheDiskName, cacheScope, err := validateDiskConfig("cache", cfg.CacheDisk, fsCfg)
+	cacheDiskName, cacheScope, err := validateDiskConfig("cache", cfg.CacheDisk, fsCfg, basePath, memo)
 	if err != nil {
 		return fmt.Errorf("laravelglide: %w", err)
 	}
 	var wmDiskName, wmScope string
 	if cfg.WatermarksDisk != "" {
-		wmDiskName, wmScope, err = validateDiskConfig("watermarks", cfg.WatermarksDisk, fsCfg)
+		wmDiskName, wmScope, err = validateDiskConfig("watermarks", cfg.WatermarksDisk, fsCfg, basePath, memo)
 		if err != nil {
 			return fmt.Errorf("laravelglide: %w", err)
 		}
@@ -77,6 +83,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 
 	svc := &service{
 		config:        cfg.Clone(),
+		registeredCfg: appCfg,
 		signer:        signer,
 		urls:          glide.NewURLBuilder(cfg.BaseURL, signer),
 		coordinator:   glide.NewRenderCoordinator(cfg.Limits.MaxConcurrentRenders),
@@ -110,8 +117,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 // validateDiskConfig checks that diskName (or fsCfg.Default when empty) exists
 // in fsCfg.Disks, rejects promoting ReadThroughDisk chains (which can spool
 // unbounded fallback objects before GetWithLimit enforces byte caps), and
-// returns a canonical scope ID for cache isolation.
-func validateDiskConfig(role, diskName string, fsCfg config.Filesystems) (string, string, error) {
+// returns a fixed-size canonical scope digest for cache isolation.
+func validateDiskConfig(role, diskName string, fsCfg config.Filesystems, basePath string, memo map[string]string) (string, string, error) {
 	resolved := diskName
 	if resolved == "" {
 		resolved = fsCfg.Default
@@ -122,14 +129,32 @@ func validateDiskConfig(role, diskName string, fsCfg config.Filesystems) (string
 	if _, ok := fsCfg.Disks[resolved]; !ok {
 		return "", "", fmt.Errorf("%w: %s storage disk %q is not defined in config.Filesystems.Disks", glide.ErrInvalidConfig, role, resolved)
 	}
-	scope, err := inspectDiskChain(role, resolved, fsCfg.Disks, map[string]bool{})
+	scope, err := inspectDiskChain(role, resolved, basePath, fsCfg.Disks, map[string]bool{}, memo)
 	if err != nil {
 		return "", "", err
 	}
 	return resolved, scope, nil
 }
 
-func inspectDiskChain(role, name string, disks map[string]config.Disk, seen map[string]bool) (string, error) {
+func resolveLocalDiskRoot(root, basePath string) string {
+	if !filepath.IsAbs(root) {
+		root = filepath.Join(basePath, root)
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		return abs
+	}
+	return filepath.Clean(root)
+}
+
+func hashDiskScope(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func inspectDiskChain(role, name, basePath string, disks map[string]config.Disk, seen map[string]bool, memo map[string]string) (string, error) {
+	if cached, ok := memo[name]; ok {
+		return cached, nil
+	}
 	if seen[name] {
 		return "", fmt.Errorf("%w: cyclic storage disk reference %q", glide.ErrInvalidConfig, name)
 	}
@@ -139,33 +164,38 @@ func inspectDiskChain(role, name string, disks map[string]config.Disk, seen map[
 	if !ok {
 		return "", fmt.Errorf("%w: %s storage disk %q is not defined", glide.ErrInvalidConfig, role, name)
 	}
+	var scope string
 	switch d := disk.(type) {
 	case config.LocalDisk:
-		return fmt.Sprintf("laravel-local:%s:%s", name, d.Root), nil
+		absRoot := resolveLocalDiskRoot(d.Root, basePath)
+		scope = hashDiskScope(fmt.Sprintf("laravel-local:%s\x00%s", name, absRoot))
 	case config.S3Disk:
-		return fmt.Sprintf("laravel-s3:%s:%s:%s:%s", name, d.Region, d.Endpoint, d.Bucket), nil
+		scope = hashDiskScope(fmt.Sprintf("laravel-s3:%s\x00%s\x00%s\x00%s", name, d.Region, d.Endpoint, d.Bucket))
 	case config.CloudDisk:
-		return fmt.Sprintf("laravel-cloud:%s:%s:%s:%s", name, d.Region, d.Endpoint, d.Bucket), nil
+		scope = hashDiskScope(fmt.Sprintf("laravel-cloud:%s\x00%s\x00%s\x00%s", name, d.Region, d.Endpoint, d.Bucket))
 	case config.ReadThroughDisk:
 		if d.Promotion != config.PromoteNever {
 			return "", fmt.Errorf("%w: %s disk %q uses ReadThroughDisk with promotion enabled; set Promotion: config.PromoteNever so byte limits are enforced before reading fallback objects", glide.ErrInvalidConfig, role, name)
 		}
-		pScope, err := inspectDiskChain(role, d.Primary, disks, seen)
+		pScope, err := inspectDiskChain(role, d.Primary, basePath, disks, seen, memo)
 		if err != nil {
 			return "", err
 		}
-		fScope, err := inspectDiskChain(role, d.Fallback, disks, seen)
+		fScope, err := inspectDiskChain(role, d.Fallback, basePath, disks, seen, memo)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("laravel-rt:%s(%s|%s)", name, pScope, fScope), nil
+		scope = hashDiskScope(fmt.Sprintf("laravel-rt:%s\x00%s\x00%s", name, pScope, fScope))
 	default:
-		return fmt.Sprintf("laravel-disk:%s:%T", name, disk), nil
+		scope = hashDiskScope(fmt.Sprintf("laravel-disk:%s\x00%T", name, disk))
 	}
+	memo[name] = scope
+	return scope, nil
 }
 
 type service struct {
 	config        Config
+	registeredCfg *config.Config
 	signer        glide.Signer
 	urls          *glide.URLBuilder
 	coordinator   *glide.RenderCoordinator
@@ -195,16 +225,23 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 	svc := laravel.ServicesOf[*service](ctx)
 	cfg := svc.config
 
-	// Re-verify disk existence in the active config in case it changed dynamically.
-	if appCfg := config.From(ctx); appCfg != nil {
-		if _, _, err := validateDiskConfig("source", cfg.SourceDisk, appCfg.Filesystems); err != nil {
+	srcScopeID := svc.srcScopeID
+	cacheScopeID := svc.cacheScopeID
+	wmScopeID := svc.wmScopeID
+
+	// Reuse the validated scopes from Package.Register when the active config is unchanged;
+	// only re-validate (with memoization) if a different *config.Config is attached to ctx.
+	if appCfg := config.From(ctx); appCfg != nil && appCfg != svc.registeredCfg {
+		memo := make(map[string]string, len(appCfg.Filesystems.Disks))
+		var err error
+		if _, srcScopeID, err = validateDiskConfig("source", cfg.SourceDisk, appCfg.Filesystems, appCfg.App.BasePath, memo); err != nil {
 			return nil, err
 		}
-		if _, _, err := validateDiskConfig("cache", cfg.CacheDisk, appCfg.Filesystems); err != nil {
+		if _, cacheScopeID, err = validateDiskConfig("cache", cfg.CacheDisk, appCfg.Filesystems, appCfg.App.BasePath, memo); err != nil {
 			return nil, err
 		}
 		if cfg.WatermarksDisk != "" {
-			if _, _, err := validateDiskConfig("watermarks", cfg.WatermarksDisk, appCfg.Filesystems); err != nil {
+			if _, wmScopeID, err = validateDiskConfig("watermarks", cfg.WatermarksDisk, appCfg.Filesystems, appCfg.App.BasePath, memo); err != nil {
 				return nil, err
 			}
 		}
@@ -219,11 +256,11 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		return nil, fmt.Errorf("%w: cache storage disk %q is unavailable", glide.ErrInvalidConfig, cfg.CacheDisk)
 	}
 
-	srcFS, err := NewStorageFilesystem(srcDisk, svc.srcScopeID)
+	srcFS, err := NewStorageFilesystem(srcDisk, srcScopeID)
 	if err != nil {
 		return nil, err
 	}
-	cacheFS, err := NewStorageFilesystem(cacheDisk, svc.cacheScopeID)
+	cacheFS, err := NewStorageFilesystem(cacheDisk, cacheScopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +271,7 @@ func ServerFrom(ctx context.Context) (*glide.Server, error) {
 		if wmDisk == nil {
 			return nil, fmt.Errorf("%w: watermarks storage disk %q is unavailable", glide.ErrInvalidConfig, cfg.WatermarksDisk)
 		}
-		wmFS, err = NewStorageFilesystem(wmDisk, svc.wmScopeID)
+		wmFS, err = NewStorageFilesystem(wmDisk, wmScopeID)
 		if err != nil {
 			return nil, err
 		}
@@ -296,7 +333,7 @@ func ResponseForRequest(r *web.Request) *web.Response {
 
 	// Verify signature FIRST in constant time before any disk or decode work.
 	if svc.signer != nil {
-		if err := svc.signer.ValidateRequest(r.URL.Path, params); err != nil {
+		if err := glide.ValidateHTTPRequest(svc.signer, r.URL, params); err != nil {
 			return web.Abort(http.StatusForbidden)
 		}
 	} else if svc.config.RequireSignature {
@@ -352,7 +389,7 @@ func extractPathPrefix(baseURL string) string {
 	if strings.HasPrefix(baseURL, "//") {
 		baseURL = "http:" + baseURL
 	}
-	if parsed, err := url.Parse(baseURL); err == nil && parsed.Host != "" {
+	if parsed, err := url.Parse(baseURL); err == nil {
 		return strings.Trim(parsed.Path, "/")
 	}
 	return strings.Trim(baseURL, "/")

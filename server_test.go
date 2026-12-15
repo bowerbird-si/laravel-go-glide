@@ -210,6 +210,57 @@ func TestServerOutputLimitSeparateFromInputLimit(t *testing.T) {
 	if cached {
 		t.Fatal("oversized output was written to cache")
 	}
+
+	// Tight MaxOutputBytes must ALSO reject an already-warm cached variant on read.
+	srvTightWarm, err := glide.NewServer(glide.ServerConfig{
+		Source: src,
+		Cache:  cache, // shares warm cache populated by srv above
+		Limits: tightOut,
+	})
+	if err != nil {
+		t.Fatalf("NewServer tight warm: %v", err)
+	}
+	if _, err := srvTightWarm.ImageResponse(ctx, "small.jpg", glide.Params{"fm": "png"}); !errors.Is(err, glide.ErrLimitExceeded) {
+		t.Fatalf("warm cache hit over MaxOutputBytes err = %v, want ErrLimitExceeded", err)
+	}
+	if _, err := srvTightWarm.ImageAsBase64(ctx, "small.jpg", glide.Params{"fm": "png"}); !errors.Is(err, glide.ErrLimitExceeded) {
+		t.Fatalf("warm cache base64 over MaxOutputBytes err = %v, want ErrLimitExceeded", err)
+	}
+
+	// Lowering MaxImageSize must not serve a warm oversized cached image from a higher cap.
+	srvBig, err := glide.NewServer(glide.ServerConfig{
+		Source:       src,
+		Cache:        cache,
+		MaxImageSize: 10_000,
+	})
+	if err != nil {
+		t.Fatalf("NewServer big max: %v", err)
+	}
+	respBig, err := srvBig.ImageResponse(ctx, "small.jpg", glide.Params{"w": "40", "h": "40", "fit": "stretch", "fm": "png"})
+	if err != nil {
+		t.Fatalf("srvBig ImageResponse: %v", err)
+	}
+	imgBig, _ := image.Read(respBig.Body)
+	if imgBig.Width()*imgBig.Height() != 1600 {
+		t.Fatalf("srvBig area = %d, want 1600", imgBig.Width()*imgBig.Height())
+	}
+
+	srvSmall, err := glide.NewServer(glide.ServerConfig{
+		Source:       src,
+		Cache:        cache,
+		MaxImageSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewServer small max: %v", err)
+	}
+	respSmall, err := srvSmall.ImageResponse(ctx, "small.jpg", glide.Params{"w": "40", "h": "40", "fit": "stretch", "fm": "png"})
+	if err != nil {
+		t.Fatalf("srvSmall ImageResponse: %v", err)
+	}
+	imgSmall, _ := image.Read(respSmall.Body)
+	if imgSmall.Width()*imgSmall.Height() > 100 {
+		t.Fatalf("lowered MaxImageSize=100 served warm oversized %dx%d image", imgSmall.Width(), imgSmall.Height())
+	}
 }
 
 func TestServerCoalescesConcurrentColdRenders(t *testing.T) {

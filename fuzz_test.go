@@ -1,9 +1,12 @@
 package glide
 
 import (
+	"context"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/bowerbird-si/laravel-go-image"
 )
 
 func FuzzCleanRequestPath(f *testing.F) {
@@ -167,7 +170,14 @@ func FuzzValidateParams(f *testing.F) {
 	f.Add("100", "100", "2", "crop-50-50-2", "10", "50", "10,ff0000,expand", "jpg")
 	f.Add("999999999999", "100", "8", "crop-50-50-99", "99999", "100", "99999,fff,expand", "invalid")
 	f.Add("2e1", "1", "1", "stretch", "", "", "", "png")
+	f.Add("2e1px", "", "1", "contain", "", "", "", "png")
+	f.Add("", "100", "2", "crop", "", "", "", "png")
 	limits := DefaultLimits()
+	baseImg, err := image.Create(16, 12)
+	if err != nil {
+		f.Fatalf("image.Create: %v", err)
+	}
+	sizer := SizeManipulator{MaxImageSize: 64, Limits: limits}
 	f.Fuzz(func(t *testing.T, w, h, dpr, fit, markw, blur, border, fm string) {
 		params := Params{
 			"w":      w,
@@ -179,17 +189,20 @@ func FuzzValidateParams(f *testing.F) {
 			"border": border,
 			"fm":     fm,
 		}
-		if err := limits.ValidateParams(params, 4_000_000); err == nil {
-			pw, hasW := parsePositiveParamInt(w)
-			ph, hasH := parsePositiveParamInt(h)
-			if hasW && hasH {
-				d := resolveDPR(dpr, limits.MaxDPR)
-				rw, rh := limitDimensions(phpRound(float64(pw)*d), phpRound(float64(ph)*d), 4_000_000)
-				if int64(rw)*int64(rh) > 4_000_000 {
-					t.Fatalf("limited area %dx%d exceeds 4_000_000", rw, rh)
+		if err := limits.ValidateParams(params, 64); err == nil {
+			out, runErr := sizer.Run(context.Background(), baseImg.Clone(), params)
+			if runErr == nil {
+				ow, oh := out.Dimensions()
+				if int64(ow)*int64(oh) > 64 && (params["w"] != "" || params["h"] != "") {
+					pw, hasW := parsePositiveParamInt(w)
+					ph, hasH := parsePositiveParamInt(h)
+					if (hasW && pw > 0) || (hasH && ph > 0) {
+						t.Fatalf("SizeManipulator(%q, %q, fit=%q, dpr=%q) rendered %dx%d > maxImageSize=64", w, h, fit, dpr, ow, oh)
+					}
 				}
 			}
 		}
+		_ = limits.ValidateParams(params, 4_000_000)
 		_ = limits.ValidateParams(params, 0)
 	})
 }

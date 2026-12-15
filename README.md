@@ -100,7 +100,7 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 - **Progressive JPEG and interlacing (`api.encoder.progressive-interlace`):** `fm=pjpg` produces baseline `image/jpeg` (with `.jpg` cache extension when `CacheWithFileExtensions` is enabled) and `interlace` does not switch encoders to progressive/interlaced output.
 - **JPEG shrink-on-load (`api.decoder.shrink-on-load`):** Decoding runs in pure Go through `laravel-go-image` with pre-decode dimension, pixel, frame and byte-size limits rather than native `libjpeg`/`Imagick` FFI.
 - **EXIF temp directory (`server.temp-dir`):** EXIF orientation decoding runs in memory via `laravel-go-image` and needs no temporary directory on disk.
-- **Factory extension points and Laravel adapter (`server.factory.extensions`):** Go wires pure-Go `laravel-go-image`, `glide.Response`, `net/http.Handler` and the bundled `laravelglide` adapter directly rather than PHP mutable factory hooks (PHP's Laravel integration is published separately); custom manipulators remain configurable via `NewAPI`.
+- **Factory extension points and Laravel adapter (`server.factory`):** Go wires pure-Go `laravel-go-image`, `glide.Response`, `net/http.Handler` and the bundled `laravelglide` adapter directly rather than PHP mutable factory hooks (PHP's Laravel integration is published separately); custom manipulators remain configurable via `NewAPI`.
 - **Cache isolation:** `NewServer` scopes cache keys by source and watermark identity by default so servers sharing a cache cannot collide; opt in to `UnscopedCachePath: true` only for dedicated single-source caches needing PHP's raw `<sourcePath>/<xxh3>` layout.
 - **Pixel tolerances:** Resampling, blur, sharpen, contrast, gamma, sepia and lossy JPEG/WebP encoders differ slightly at the pixel level from PHP GD (`libgd`); conformance tests assert exact dimensions, MIME types and reviewed channel tolerances in [`conformance_test.go`](conformance_test.go).
 
@@ -125,7 +125,7 @@ See the [guide](docs/index.md) for all manipulators, Laravel configuration, cook
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-32 tests · 153 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
+33 tests · 153 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

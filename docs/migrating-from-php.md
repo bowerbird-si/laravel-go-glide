@@ -77,7 +77,7 @@ Every `diverged` row in [`parity.toml`](../parity.toml) is listed here:
 
 ## Migration traps
 
-- **Query key order and wire interoperability:** `URLBuilder.GetURL` emits query parameters in deterministic sorted key order and escapes each path segment with `url.PathEscape`. Cross-language verification against PHP `league/glide` 4.x applies when using opt-in legacy MD5 mode (`NewLegacyMD5Signature` / `GLIDE_SIGNATURE_ALGORITHM=md5-compat`).
+- **Query key order and wire interoperability:** `URLBuilder.GetURL` emits query parameters in deterministic sorted key order and escapes each path segment with `url.PathEscape`. Cross-language verification against existing PHP `league/glide` 4.x URLs applies when using opt-in legacy MD5 mode (`NewLegacyMD5Signature` / `GLIDE_SIGNATURE_ALGORITHM=md5-compat`), which verifies both decoded paths and RFC-3986-escaped paths (such as `photo%20example.png`).
 - **Default cache isolation:** By default, `NewServer` prefixes cache paths with a source/watermark isolation scope so two servers sharing a cache disk never serve another source's image. Opt in to `UnscopedCachePath: true` only when migrating a single-tenant cache that must match PHP's raw `<sourcePath>/<xxh3>` layout.
 - **Strict path validation:** Request paths containing `..`, `.`, backslashes, NUL bytes, drive prefixes or schemes (`file://`) are rejected with `glide.ErrInvalidPath`.
 - **Pixel-level codec differences:** Resampling, blur, sharpen, contrast, sepia, gamma and lossy JPEG/WebP output can differ slightly at the pixel level from PHP GD (`libgd`) while preserving dimensions, MIME types and visual output. All 153 PHP fixtures verify against explicit documented tolerances in [`conformance_test.go`](../conformance_test.go).

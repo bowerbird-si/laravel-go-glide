@@ -248,6 +248,45 @@ func TestSecurityEscapedFilenamesRoundTrip(t *testing.T) {
 			t.Errorf("GetURL(%q) err = %v, want ErrInvalidPath", bad, err)
 		}
 	}
+
+	// Legacy MD5 mode must verify existing PHP Glide 4.2.1 URLs signed over escaped paths
+	// (e.g. /img/photo%20example.png) while default HMAC-SHA256 strictly requires canonical decoded paths.
+	if err := src.Write(ctx, "photo example.png", makeSyntheticPNG(t, 16, 16)); err != nil {
+		t.Fatalf("write photo example.png: %v", err)
+	}
+	legacySig, err := glide.NewLegacyMD5Signature("secret")
+	if err != nil {
+		t.Fatalf("NewLegacyMD5Signature: %v", err)
+	}
+	srvLegacy, err := glide.NewServer(glide.ServerConfig{
+		Source:           src,
+		Cache:            glide.NewMemoryFilesystem(),
+		BaseURL:          "/img",
+		Signer:           legacySig,
+		RequireSignature: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer legacy: %v", err)
+	}
+	phpEscapedSig := legacySig.GenerateSignature("/img/photo%20example.png", glide.Params{"w": "10", "fm": "png"})
+	legacyURL := "/img/photo%20example.png?fm=png&w=10&s=" + phpEscapedSig
+	recLegacy := httptest.NewRecorder()
+	srvLegacy.ServeHTTP(recLegacy, httptest.NewRequest(http.MethodGet, legacyURL, nil))
+	if recLegacy.Code != http.StatusOK {
+		t.Fatalf("legacy MD5 escaped-path URL status = %d, want 200", recLegacy.Code)
+	}
+	recLegacyBad := httptest.NewRecorder()
+	srvLegacy.ServeHTTP(recLegacyBad, httptest.NewRequest(http.MethodGet, "/img/photo%20example.png?fm=png&w=10&s=00000000000000000000000000000000", nil))
+	if recLegacyBad.Code != http.StatusForbidden {
+		t.Fatalf("legacy MD5 tampered URL status = %d, want 403", recLegacyBad.Code)
+	}
+
+	// MemoryFilesystem instances must have distinct random 32-hex-char scope IDs.
+	m1 := glide.NewMemoryFilesystem()
+	m2 := glide.NewMemoryFilesystem()
+	if m1.ScopeID() == m2.ScopeID() || len(m1.ScopeID()) != len("mem:")+32 {
+		t.Fatalf("MemoryFilesystem ScopeIDs = %q, %q; want distinct 32-hex-char random IDs", m1.ScopeID(), m2.ScopeID())
+	}
 }
 
 func TestSecurityRasterMIMESniffingIgnoresFakeExtension(t *testing.T) {

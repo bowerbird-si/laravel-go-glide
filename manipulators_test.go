@@ -338,14 +338,25 @@ func TestManipulatorPipeline(t *testing.T) {
 	})
 
 	t.Run("scientific-width-and-max-image-size-clamping", func(t *testing.T) {
-		// Scientific notation w=2e1 must resolve to 20 (matching PHP (int)"2e1" == 20).
-		encSci, err := api.Run(ctx, srcBytes, glide.Params{"w": "2e1", "fm": "png"})
-		if err != nil {
-			t.Fatalf("w=2e1: %v", err)
-		}
-		outSci, _ := image.Read(encSci.Bytes())
-		if outSci.Width() != 20 {
-			t.Fatalf("w=2e1 width = %d, want 20", outSci.Width())
+		// Scientific notation w=2e1 and trailing-suffix w=2e1px must both resolve to 20
+		// (matching PHP (int)"2e1" == 20 and (int)"2e1px" == 20), while w=2e resolves to 2.
+		for _, tc := range []struct {
+			w    string
+			want int
+		}{
+			{"2e1", 20},
+			{"2e1px", 20},
+			{"1.5e1px", 15},
+			{"2e", 2},
+		} {
+			encSci, err := api.Run(ctx, srcBytes, glide.Params{"w": tc.w, "fm": "png"})
+			if err != nil {
+				t.Fatalf("w=%s: %v", tc.w, err)
+			}
+			outSci, _ := image.Read(encSci.Bytes())
+			if outSci.Width() != tc.want {
+				t.Fatalf("w=%s width = %d, want %d", tc.w, outSci.Width(), tc.want)
+			}
 		}
 
 		// 100x1 with MaxImageSize=10 must never exceed area 10 even when short axis clamps to 1.

@@ -148,7 +148,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("%w: invalid watermarks_path_prefix: %v", ErrInvalidConfig, err)
 	}
 
-	cacheScope, err := deriveCacheScope(cfg.Source, srcPrefix, cfg.Watermarks, wmPrefix, cacheNS, cfg.UnscopedCachePath)
+	cacheScope, err := deriveCacheScope(cfg.Source, srcPrefix, cfg.Watermarks, wmPrefix, cacheNS, cfg.MaxImageSize, cfg.UnscopedCachePath)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cache:                   cfg.Cache,
 		cachePathPrefix:         cachePrefix,
 		cacheScope:              cacheScope,
-		baseURL:                 strings.Trim(cfg.BaseURL, "/"),
+		baseURL:                 normalizeBaseURL(cfg.BaseURL),
 		defaults:                cfg.Defaults.Clone(),
 		presets:                 presets,
 		groupCacheInFolders:     groupFolders,
@@ -198,7 +198,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}, nil
 }
 
-func deriveCacheScope(src Filesystem, srcPrefix string, wm Filesystem, wmPrefix, explicitNS string, unscoped bool) (string, error) {
+func deriveCacheScope(src Filesystem, srcPrefix string, wm Filesystem, wmPrefix, explicitNS string, maxImageSize int, unscoped bool) (string, error) {
 	if unscoped {
 		return "", nil
 	}
@@ -219,12 +219,25 @@ func deriveCacheScope(src Filesystem, srcPrefix string, wm Filesystem, wmPrefix,
 	}
 
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "ns=%s\x00src=%s\x00sp=%s\x00wm=%s\x00wp=%s", explicitNS, srcID, srcPrefix, wmID, wmPrefix)
+	_, _ = fmt.Fprintf(h, "ns=%s\x00src=%s\x00sp=%s\x00wm=%s\x00wp=%s\x00max=%d", explicitNS, srcID, srcPrefix, wmID, wmPrefix, maxImageSize)
 	digest := hex.EncodeToString(h.Sum(nil))[:16]
 	if explicitNS != "" {
 		return explicitNS + "/" + digest, nil
 	}
 	return digest, nil
+}
+
+func normalizeBaseURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "//") {
+		raw = "http:" + raw
+	}
+	if parsed, err := url.Parse(raw); err == nil {
+		return strings.Trim(parsed.Path, "/")
+	}
+	return strings.Trim(raw, "/")
 }
 
 // Source returns the source filesystem (PHP Server::getSource).
@@ -594,6 +607,31 @@ func ParseStrictQuery(rawQuery string) (Params, error) {
 	return ParamsFromQuery(values), nil
 }
 
+// ValidateHTTPRequest verifies an incoming HTTP request URL against signer in
+// constant time. Default HMAC-SHA256 signers validate strictly against the
+// canonical decoded reqURL.Path. Opt-in legacy MD5 signers
+// (AlgorithmGlideCompat) accept either reqURL.Path or the RFC-3986-escaped
+// reqURL.EscapedPath() so existing PHP league/glide 4.x URLs containing spaces
+// or percent-encoded characters continue to verify.
+func ValidateHTTPRequest(signer Signer, reqURL *url.URL, params Params) error {
+	if signer == nil || reqURL == nil {
+		return fmt.Errorf("%w: signer is not configured", ErrInvalidConfig)
+	}
+	err := signer.ValidateRequest(reqURL.Path, params)
+	if err == nil {
+		return nil
+	}
+	if sig, ok := signer.(*Signature); ok && sig.Algorithm() == AlgorithmGlideCompat {
+		escaped := reqURL.EscapedPath()
+		if escaped != reqURL.Path {
+			if errEsc := sig.ValidateRequest(escaped, params); errEsc == nil {
+				return nil
+			}
+		}
+	}
+	return err
+}
+
 // ServeHTTP serves GET/HEAD image requests. Query parsing, duplicate-key checks,
 // and constant-time signature verification run BEFORE any path resolution,
 // storage access, or image decoding.
@@ -611,7 +649,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Verify signature FIRST, before any filesystem or decoding work.
 	if s.signer != nil {
-		if err := s.signer.ValidateRequest(r.URL.Path, params); err != nil {
+		if err := ValidateHTTPRequest(s.signer, r.URL, params); err != nil {
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}

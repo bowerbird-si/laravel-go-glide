@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bowerbird-si/laravel-go-glide"
@@ -179,15 +181,134 @@ func TestCustomControllerResponseForRequestEnforcesSignature(t *testing.T) {
 	}
 
 	client := webtest.New(t, app)
-	// Missing and invalid signatures must be rejected with 403.
+	// Missing and invalid signatures must be rejected with 403 BEFORE touching storage
+	// (even for a non-existent path that would otherwise return 404, leaving cache empty).
 	client.Get("/custom-img/photo.jpg?w=12").AssertStatus(http.StatusForbidden)
 	client.Get("/custom-img/photo.jpg?w=12&s=bad").AssertStatus(http.StatusForbidden)
+	client.Get("/custom-img/does-not-exist.jpg?w=12&s=bad").AssertStatus(http.StatusForbidden)
+	if entries, err := os.ReadDir(filepath.Join(baseDir, "glide-cache")); err == nil && len(entries) != 0 {
+		t.Fatalf("unauthorized request created cache entries: %v", entries)
+	}
+	// Trusted DirectResponse on the same missing file touches storage and returns ErrFileNotFound.
+	if _, err := laravelglide.DirectResponse(ctx, "/custom-img/does-not-exist.jpg", glide.Params{"w": "12"}); !errors.Is(err, glide.ErrFileNotFound) {
+		t.Fatalf("DirectResponse missing err = %v, want ErrFileNotFound", err)
+	}
 
 	signedURL, err := laravelglide.URL(ctx, "photo.jpg", glide.Params{"w": "12"})
 	if err != nil {
 		t.Fatalf("URL: %v", err)
 	}
 	client.Get(signedURL).AssertStatus(http.StatusOK).AssertHeader("Content-Type", "image/png")
+}
+
+func TestRelativeLocalRootsAcrossAppsDoNotShareCacheAndEscapedBaseURL(t *testing.T) {
+	sharedCacheDir := t.TempDir()
+	appBaseA := t.TempDir()
+	appBaseB := t.TempDir()
+
+	makeAppWithBase := func(appBase string, baseURL, routePrefix string, extraDisks map[string]config.Disk) *laravel.App {
+		t.Helper()
+		env := config.NewEnv(map[string]string{
+			"APP_KEY":          "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"APP_URL":          "https://example.com",
+			"SESSION_DRIVER":   "memory",
+			"CACHE_STORE":      "memory",
+			"QUEUE_CONNECTION": "sync",
+		})
+		app, err := laravel.New(laravel.Options{
+			Env:    env,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Configure: func(cfg *config.Config, _ *config.Env) {
+				cfg.App.BasePath = appBase
+				cfg.Filesystems.Default = "source"
+				cfg.Filesystems.Disks = map[string]config.Disk{
+					"source": config.LocalDisk{Root: "uploads"}, // relative to App.BasePath
+					"cache":  config.LocalDisk{Root: sharedCacheDir},
+				}
+				for k, v := range extraDisks {
+					cfg.Filesystems.Disks[k] = v
+				}
+			},
+			Packages: []laravel.Package{
+				laravelglide.New(func(cfg *laravelglide.Config) {
+					cfg.SourceDisk = "source"
+					cfg.CacheDisk = "cache"
+					cfg.SignKey = "shared-test-key"
+					cfg.BaseURL = baseURL
+					cfg.RoutePrefix = routePrefix
+				}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("laravel.New(%s): %v", appBase, err)
+		}
+		t.Cleanup(func() { _ = app.Close() })
+		return app
+	}
+
+	appA := makeAppWithBase(appBaseA, "/img", "/img", nil)
+	appB := makeAppWithBase(appBaseB, "/img", "/img", nil)
+
+	// Write distinct solid-color PNGs at the same relative key "same.png" in appA and appB.
+	imgRed, _ := image.Create(16, 16)
+	imgRed.Fill(image.ColorRGB(230, 20, 20))
+	redBytes, _ := imgRed.ToPNG()
+
+	imgBlue, _ := image.Create(16, 16)
+	imgBlue.Fill(image.ColorRGB(20, 20, 230))
+	blueBytes, _ := imgBlue.ToPNG()
+
+	ctxA := appA.Context(context.Background())
+	ctxB := appB.Context(context.Background())
+	if err := storage.Use("source").Put(ctxA, "same.png", redBytes.Bytes()); err != nil {
+		t.Fatalf("put appA: %v", err)
+	}
+	if err := storage.Use("source").Put(ctxB, "same.png", blueBytes.Bytes()); err != nil {
+		t.Fatalf("put appB: %v", err)
+	}
+
+	urlA, err := laravelglide.URL(ctxA, "same.png", glide.Params{"w": "8", "fm": "png"})
+	if err != nil {
+		t.Fatalf("urlA: %v", err)
+	}
+	urlB, err := laravelglide.URL(ctxB, "same.png", glide.Params{"w": "8", "fm": "png"})
+	if err != nil {
+		t.Fatalf("urlB: %v", err)
+	}
+
+	resA := webtest.New(t, appA).Get(urlA).AssertStatus(http.StatusOK)
+	resB := webtest.New(t, appB).Get(urlB).AssertStatus(http.StatusOK)
+	gotA, _ := image.Read([]byte(resA.Body))
+	gotB, _ := image.Read([]byte(resB.Body))
+	cA, _ := gotA.PickColor(4, 4)
+	cB, _ := gotB.PickColor(4, 4)
+	if cA.R < 200 || cB.B < 200 {
+		t.Fatalf("cross-app shared cache collision: appA=%+v appB=%+v", cA, cB)
+	}
+
+	// Escaped root-relative BaseURL ("/my%2Dimg") must decode consistently for signing and storage.
+	appEsc := makeAppWithBase(t.TempDir(), "/my%2Dimg", "/my-img", nil)
+	ctxEsc := appEsc.Context(context.Background())
+	if err := storage.Use("source").Put(ctxEsc, "pic.png", redBytes.Bytes()); err != nil {
+		t.Fatalf("put appEsc: %v", err)
+	}
+	escURL, err := laravelglide.URL(ctxEsc, "pic.png", glide.Params{"w": "8", "fm": "png"})
+	if err != nil {
+		t.Fatalf("URL escaped base: %v", err)
+	}
+	webtest.New(t, appEsc).Get(escURL).AssertStatus(http.StatusOK).AssertHeader("Content-Type", "image/png")
+
+	// Overlapping diamond ReadThroughDisk DAG with PromoteNever must validate cleanly in O(V+E).
+	leafDir := t.TempDir()
+	appDAG := makeAppWithBase(t.TempDir(), "/img", "/img", map[string]config.Disk{
+		"leaf":   config.LocalDisk{Root: leafDir},
+		"mid1":   config.ReadThroughDisk{Primary: "leaf", Fallback: "leaf", Promotion: config.PromoteNever},
+		"mid2":   config.ReadThroughDisk{Primary: "mid1", Fallback: "mid1", Promotion: config.PromoteNever},
+		"source": config.ReadThroughDisk{Primary: "mid2", Fallback: "mid2", Promotion: config.PromoteNever},
+	})
+	if _, err := laravelglide.ServerFrom(appDAG.Context(context.Background())); err != nil {
+		t.Fatalf("diamond ReadThroughDisk ServerFrom: %v", err)
+	}
 }
 
 func TestUnknownDiskAndPromotingReadThroughRejectedAtRegistration(t *testing.T) {

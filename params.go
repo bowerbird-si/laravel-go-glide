@@ -1,6 +1,7 @@
 package glide
 
 import (
+	"errors"
 	"maps"
 	"math"
 	"net/url"
@@ -107,60 +108,97 @@ func parsePHPNumeric(s string) (float64, bool) {
 }
 
 // parsePHPInt parses a string the way PHP's (int) cast handles numeric inputs
-// for width/height parameters (e.g. "100" -> 100, "100.1" -> 100, "2e1" -> 20,
-// "-5" -> -5, "abc" -> 0). Returns overflow=true if a positive numeric value
-// exceeds safe integer bounds.
+// and numeric prefixes for width/height parameters (e.g. "100" -> 100,
+// "100.1" -> 100, "2e1" -> 20, "2e1px" -> 20, "-5" -> -5, "abc" -> 0).
+// Returns overflow=true if a positive numeric value exceeds safe integer bounds.
 func parsePHPInt(s string) (val int, ok bool, overflow bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return 0, false, false
 	}
 
-	// Handle full numeric strings including scientific notation ("2e1" -> 20).
-	if v, numOK := parsePHPNumeric(trimmed); numOK {
-		trunc := math.Trunc(v)
-		if trunc > 1e9 {
-			return 0, false, true
-		}
-		if trunc < -1e9 {
-			return -1, true, false
-		}
-		return int(trunc), true, false
-	}
-	// Detect float overflow (e.g. "1e400") for positive numeric prefixes.
-	if trimmed[0] != '-' && strings.ContainsAny(trimmed, "eE") {
-		if _, err := strconv.ParseFloat(trimmed, 64); err != nil && strings.Contains(err.Error(), "value out of range") {
-			return 0, false, true
-		}
-	}
-
-	// Fallback: leading integer prefix (PHP (int)"100px" -> 100).
-	i := 0
-	neg := false
-	if trimmed[i] == '+' {
-		i++
-	} else if trimmed[i] == '-' {
-		neg = true
-		i++
-	}
-	startDigits := i
-	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
-		i++
-	}
-	if i == startDigits {
+	prefix, neg, hasPrefix := scanPHPNumericPrefix(trimmed)
+	if !hasPrefix {
 		return 0, false, false
 	}
-	n, err := strconv.ParseInt(trimmed[:i], 10, 64)
+
+	// Parse float (handles integer, decimal, and scientific notation prefixes).
+	v, err := strconv.ParseFloat(prefix, 64)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			if !neg {
+				return 0, false, true
+			}
+			return -1, true, false
+		}
+		return 0, false, false
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
 		if !neg {
 			return 0, false, true
 		}
 		return -1, true, false
 	}
-	if n > 1_000_000_000 {
+	trunc := math.Trunc(v)
+	if trunc > 1e9 {
 		return 0, false, true
 	}
-	return int(n), true, false
+	if trunc < -1e9 {
+		return -1, true, false
+	}
+	return int(trunc), true, false
+}
+
+// scanPHPNumericPrefix scans the maximal leading PHP numeric token:
+// [+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?
+func scanPHPNumericPrefix(s string) (prefix string, neg bool, ok bool) {
+	i := 0
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		neg = s[i] == '-'
+		i++
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	hasDigits := i > intStart
+	if i < len(s) && s[i] == '.' {
+		dotPos := i
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i > fracStart {
+			hasDigits = true
+		} else if !hasDigits {
+			return "", false, false
+		} else {
+			// Keep trailing dot only if followed by valid exponent or end; PHP parses "10." as 10.
+			_ = dotPos
+		}
+	}
+	if !hasDigits {
+		return "", false, false
+	}
+	// Optional exponent only when followed by at least one digit.
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		expPos := i
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		expDigitStart := j
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > expDigitStart {
+			i = j
+		} else {
+			i = expPos
+		}
+	}
+	return s[:i], neg, true
 }
 
 // parsePHPBool mirrors PHP's filter_var($v, FILTER_VALIDATE_BOOLEAN).

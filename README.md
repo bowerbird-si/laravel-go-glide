@@ -62,17 +62,18 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-glide/blob/main/docs/
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-glide` | none | — | — | 1.27 |
+| `github.com/bowerbird-si/laravel-go-glide` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-13 tests · 0 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
+17 tests · 0 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
 ## Related packages
 
 - [`laravel-rust-glide`](https://github.com/bowerbird-si/laravel-rust-glide): the Rust version of this package.
+- [`laravel-go-image`](https://github.com/bowerbird-si/laravel-go-image): pure-Go image codecs and transforms powering Glide manipulations.
 <!-- /kit:related -->
 
 ## Contributing

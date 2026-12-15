@@ -14,13 +14,13 @@ import (
 type SignatureAlgorithm uint8
 
 const (
-	// AlgorithmGlideCompat matches PHP league/glide 4.2.1's signature format
-	// (hex MD5 of signKey + ":" + ltrim(path, "/") + "?" + http_build_query(params)),
-	// verified in constant time.
-	AlgorithmGlideCompat SignatureAlgorithm = iota
 	// AlgorithmHMACSHA256 signs ltrim(path, "/") + "?" + http_build_query(params)
-	// with HMAC-SHA256 (lowercase hex), verified in constant time.
-	AlgorithmHMACSHA256
+	// with HMAC-SHA256 (lowercase hex), verified in constant time. This is the default.
+	AlgorithmHMACSHA256 SignatureAlgorithm = iota
+	// AlgorithmGlideCompat matches PHP league/glide 4.2.1's legacy MD5 signature format
+	// (hex MD5 of signKey + ":" + ltrim(path, "/") + "?" + http_build_query(params)),
+	// verified in constant time. Opt-in for interoperability with existing PHP-signed URLs.
+	AlgorithmGlideCompat
 )
 
 // Signer signs and validates Glide image URLs, corresponding to PHP
@@ -41,17 +41,11 @@ type Signature struct {
 	algo    SignatureAlgorithm
 }
 
-// NewSignature constructs a Signature compatible with PHP league/glide 4.2.1
-// (PHP SignatureFactory::create). Use NewHMACSignature when PHP wire compatibility
-// is not required and HMAC-SHA256 is preferred.
+// NewSignature constructs an HMAC-SHA256 Signature verified in constant time
+// (the Go counterpart of PHP SignatureFactory::create). Use NewLegacyMD5Signature
+// when interoperability with existing PHP league/glide 4.x MD5 signatures is required.
 func NewSignature(signKey string) (*Signature, error) {
-	if signKey == "" {
-		return nil, fmt.Errorf("%w: sign key must not be empty", ErrInvalidConfig)
-	}
-	return &Signature{
-		signKey: []byte(signKey),
-		algo:    AlgorithmGlideCompat,
-	}, nil
+	return NewHMACSignature(signKey)
 }
 
 // NewHMACSignature constructs an HMAC-SHA256 URL signer verified in constant time.
@@ -65,7 +59,20 @@ func NewHMACSignature(signKey string) (*Signature, error) {
 	}, nil
 }
 
-// SignatureFactoryCreate corresponds to PHP SignatureFactory::create($signKey).
+// NewLegacyMD5Signature constructs a Signature compatible with PHP league/glide
+// 4.2.1's legacy MD5 signature format, verified in constant time.
+func NewLegacyMD5Signature(signKey string) (*Signature, error) {
+	if signKey == "" {
+		return nil, fmt.Errorf("%w: sign key must not be empty", ErrInvalidConfig)
+	}
+	return &Signature{
+		signKey: []byte(signKey),
+		algo:    AlgorithmGlideCompat,
+	}, nil
+}
+
+// SignatureFactoryCreate corresponds to PHP SignatureFactory::create($signKey),
+// defaulting to HMAC-SHA256 verified in constant time.
 func SignatureFactoryCreate(signKey string) (*Signature, error) {
 	return NewSignature(signKey)
 }

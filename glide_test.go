@@ -13,9 +13,9 @@ func TestVersion(t *testing.T) {
 }
 
 func TestSignaturePHPParityVectors(t *testing.T) {
-	sig, err := glide.SignatureFactoryCreate("example")
+	sig, err := glide.NewLegacyMD5Signature("example")
 	if err != nil {
-		t.Fatalf("SignatureFactoryCreate: %v", err)
+		t.Fatalf("NewLegacyMD5Signature: %v", err)
 	}
 
 	// Exact vector from league/glide 4.2.1 SignatureTest.php.
@@ -104,14 +104,6 @@ func TestURLBuilder(t *testing.T) {
 			params:  glide.Params{"w": "100"},
 			want:    "//cdn.example.test/img/cat.jpg?w=100",
 		},
-		{
-			name:    "signed",
-			baseURL: "http://example.test",
-			signKey: "example",
-			path:    "image.jpg",
-			params:  glide.Params{"w": "100"},
-			want:    "http://example.test/image.jpg?s=9978a40f1fc75fa64ac92ea9baf16ff3&w=100",
-		},
 	}
 
 	for _, tc := range cases {
@@ -128,6 +120,35 @@ func TestURLBuilder(t *testing.T) {
 				t.Fatalf("GetURL = %q, want %q", got, tc.want)
 			}
 		})
+	}
+
+	// Test signed URL with legacy MD5 signer matches PHP UrlBuilderFactory vector.
+	legacySig, err := glide.NewLegacyMD5Signature("example")
+	if err != nil {
+		t.Fatalf("NewLegacyMD5Signature: %v", err)
+	}
+	bLegacy := glide.NewURLBuilder("http://example.test", legacySig)
+	gotLegacy, err := bLegacy.GetURL("image.jpg", glide.Params{"w": "100"})
+	if err != nil {
+		t.Fatalf("GetURL legacy: %v", err)
+	}
+	if wantLegacy := "http://example.test/image.jpg?s=9978a40f1fc75fa64ac92ea9baf16ff3&w=100"; gotLegacy != wantLegacy {
+		t.Fatalf("legacy signed URL = %q, want %q", gotLegacy, wantLegacy)
+	}
+
+	// Default URLBuilderFactoryCreate signs with HMAC-SHA256.
+	bHMAC, err := glide.URLBuilderFactoryCreate("http://example.test", "example")
+	if err != nil {
+		t.Fatalf("URLBuilderFactoryCreate: %v", err)
+	}
+	gotHMAC, err := bHMAC.GetURL("image.jpg", glide.Params{"w": "100"})
+	if err != nil {
+		t.Fatalf("GetURL HMAC: %v", err)
+	}
+	sigHMAC, _ := glide.SignatureFactoryCreate("example")
+	wantHMAC := "http://example.test/image.jpg?s=" + sigHMAC.GenerateSignature("/image.jpg", glide.Params{"w": "100"}) + "&w=100"
+	if gotHMAC != wantHMAC {
+		t.Fatalf("HMAC signed URL = %q, want %q", gotHMAC, wantHMAC)
 	}
 }
 

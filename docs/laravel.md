@@ -1,6 +1,6 @@
 # Laravel integration
 
-Wire `laravelglide` into a Laravel for Go v0.3.0 application using `go.laravel.com/storage` disks, `GLIDE_*` environment variables, presets and signed URL helpers.
+Wire `laravelglide` into a Laravel for Go v0.7.0 application using `go.laravel.com/storage` disks, `GLIDE_*` environment variables, presets and signed URL helpers.
 
 ## Registering the package
 
